@@ -33,7 +33,7 @@ pub fn register(path: &Path, label: &str) -> Option<String> {
         return None;
     }
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    body.pointer("/result/workspace_id")?
+    body.pointer("/result/workspace/workspace_id")?
         .as_str()
         .map(str::to_string)
 }
