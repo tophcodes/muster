@@ -1,0 +1,336 @@
+//! What each verb does.
+
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::backend::{self, Backend};
+use crate::herdr;
+use crate::names;
+use crate::notes;
+use crate::paths;
+use crate::session::{self, Session, Status, Workspace};
+
+fn is_repo(path: &Path) -> bool {
+    backend::detect(path).is_some()
+}
+
+fn cwd() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The repositories a verb was given, or the one the caller stands in.
+fn wanted_repos(args: &[String]) -> Result<Vec<PathBuf>, String> {
+    let here = canonical(&cwd()?);
+    if args.is_empty() {
+        let repo =
+            paths::enclosing_repo(&here, &is_repo).ok_or("no repository here, and none named")?;
+        return Ok(vec![repo]);
+    }
+    let roots = paths::repo_roots();
+    args.iter()
+        .map(|arg| paths::resolve_repo(arg, &here, &roots, &is_repo).map(|p| canonical(&p)))
+        .collect()
+}
+
+fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<(), String> {
+    let repo_name = names::repo_name(repo).ok_or("a repository needs a directory name")?;
+    let name = names::workspace_dir_name(&repo_name, &session.bookmark);
+    let path = session.dir.join(&name);
+
+    let plan = backend::plan(backend::detect(repo), colocate)
+        .map_err(|e| format!("{}: {e}", repo.display()))?;
+    if plan == backend::Plan::ColocateThenWorkspace {
+        backend::colocate(repo)?;
+    }
+    let backend = plan.backend();
+
+    backend::add_workspace(backend, repo, &path, &name, &session.bookmark)?;
+    notes::write(&path, backend, &name, repo, &session.bookmark)?;
+
+    let herdr_id = herdr::register(&path, &session.bookmark);
+    if herdr_id.is_none() {
+        eprintln!("muster: herdr did not register {name}; the workspace works without it");
+    }
+
+    session.workspaces.push(Workspace {
+        repo: repo.to_path_buf(),
+        path,
+        name,
+        backend,
+        herdr_id,
+    });
+    Ok(())
+}
+
+/// `muster adopt <bookmark> [<repo>...]`
+pub fn adopt(bookmark: &str, repos: &[String], colocate: bool) -> Result<(), String> {
+    names::validate_bookmark(bookmark)?;
+    let root = paths::sessions_root();
+    let dir = paths::session_dir(&root, bookmark);
+
+    let mut session = if Session::manifest_path(&dir).exists() {
+        let existing = Session::load(&dir)?;
+        if existing.status == Status::Landed {
+            return Err(format!(
+                "session {bookmark} was landed; pick another bookmark or drop it first"
+            ));
+        }
+        existing
+    } else {
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        Session::new(bookmark, dir.clone())
+    };
+
+    let repos = wanted_repos(repos)?;
+    for repo in &repos {
+        if session.holds(repo) {
+            println!("{} is already in {bookmark}", repo.display());
+            continue;
+        }
+        adopt_one(&mut session, repo, colocate)?;
+    }
+    session.save()?;
+    report(&session);
+    Ok(())
+}
+
+/// `muster add <repo>...`
+pub fn add(repos: &[String], colocate: bool) -> Result<(), String> {
+    let root = paths::sessions_root();
+    let here = canonical(&cwd()?);
+    let bookmark = paths::session_of(&here, &root).ok_or_else(|| {
+        format!(
+            "not inside a session; {} holds them, or name a bookmark with `muster adopt`",
+            root.display()
+        )
+    })?;
+    let mut session = Session::load(&paths::session_dir(&root, &bookmark))?;
+    if session.status == Status::Landed {
+        return Err(format!("session {bookmark} was landed"));
+    }
+
+    for repo in &wanted_repos(repos)? {
+        if session.holds(repo) {
+            println!("{} is already in {bookmark}", repo.display());
+            continue;
+        }
+        adopt_one(&mut session, repo, colocate)?;
+    }
+    session.save()?;
+    report(&session);
+    Ok(())
+}
+
+fn report(session: &Session) {
+    println!("session {} at {}", session.bookmark, session.dir.display());
+    for ws in &session.workspaces {
+        println!("  {}  {}  {}", ws.name, ws.backend, ws.path.display());
+    }
+}
+
+/// What `ls` reports about a workspace on disk.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Clean,
+    Dirty,
+    /// The directory the manifest names is gone.
+    Missing,
+}
+
+impl State {
+    fn of(ws: &Workspace) -> State {
+        if !ws.path.is_dir() {
+            return State::Missing;
+        }
+        match backend::is_dirty(ws.backend, &ws.path) {
+            Ok(true) => State::Dirty,
+            Ok(false) => State::Clean,
+            Err(_) => State::Missing,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            State::Clean => "clean",
+            State::Dirty => "dirty",
+            State::Missing => "missing",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WorkspaceView<'a> {
+    name: &'a str,
+    repo: &'a Path,
+    path: &'a Path,
+    backend: Backend,
+    state: State,
+    herdr_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SessionView<'a> {
+    bookmark: &'a str,
+    created: u64,
+    dir: &'a Path,
+    workspaces: Vec<WorkspaceView<'a>>,
+}
+
+/// `muster ls [--json]`
+pub fn ls(json: bool) -> Result<(), String> {
+    let root = paths::sessions_root();
+    let sessions: Vec<Session> = session::all(&root)
+        .into_iter()
+        .filter(|s| s.status == Status::Active)
+        .collect();
+
+    let views: Vec<SessionView<'_>> = sessions
+        .iter()
+        .map(|s| SessionView {
+            bookmark: &s.bookmark,
+            created: s.created,
+            dir: &s.dir,
+            workspaces: s
+                .workspaces
+                .iter()
+                .map(|w| WorkspaceView {
+                    name: &w.name,
+                    repo: &w.repo,
+                    path: &w.path,
+                    backend: w.backend,
+                    state: State::of(w),
+                    herdr_id: w.herdr_id.as_deref(),
+                })
+                .collect(),
+        })
+        .collect();
+
+    if json {
+        let body = serde_json::to_string_pretty(&views)
+            .map_err(|e| format!("cannot serialise the listing: {e}"))?;
+        println!("{body}");
+        return Ok(());
+    }
+
+    if views.is_empty() {
+        println!("no sessions in {}", root.display());
+        return Ok(());
+    }
+    for view in &views {
+        println!("{}  ({} workspaces)", view.bookmark, view.workspaces.len());
+        for ws in &view.workspaces {
+            println!(
+                "  {:<28} {:<4} {:<8} {}",
+                ws.name,
+                ws.backend.to_string(),
+                ws.state.label(),
+                ws.repo.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn load_session(bookmark: &str) -> Result<Session, String> {
+    names::validate_bookmark(bookmark)?;
+    let dir = paths::session_dir(&paths::sessions_root(), bookmark);
+    if !Session::manifest_path(&dir).exists() {
+        return Err(format!("no session {bookmark}"));
+    }
+    Session::load(&dir)
+}
+
+fn detach(ws: &Workspace) -> Result<(), String> {
+    backend::forget_workspace(ws.backend, &ws.repo, &ws.path, &ws.name)?;
+    if ws.path.exists() {
+        fs::remove_dir_all(&ws.path)
+            .map_err(|e| format!("cannot remove {}: {e}", ws.path.display()))?;
+    }
+    Ok(())
+}
+
+/// `muster land <bookmark> [--purge]`
+///
+/// The bookmark and its commits stay in every repository the session touched.
+/// Merging and publishing stay manual.
+pub fn land(bookmark: &str, purge: bool) -> Result<(), String> {
+    let mut session = load_session(bookmark)?;
+    if session.status == Status::Landed {
+        return Err(format!("session {bookmark} was already landed"));
+    }
+
+    let dirty: Vec<&Workspace> = session
+        .workspaces
+        .iter()
+        .filter(|w| matches!(State::of(w), State::Dirty))
+        .collect();
+    if !dirty.is_empty() {
+        let names: Vec<&str> = dirty.iter().map(|w| w.name.as_str()).collect();
+        return Err(format!(
+            "uncommitted work in {}; commit it or use `muster drop` to discard it",
+            names.join(", ")
+        ));
+    }
+
+    if purge {
+        for ws in &session.workspaces {
+            detach(ws)?;
+        }
+        fs::remove_dir_all(&session.dir)
+            .map_err(|e| format!("cannot remove {}: {e}", session.dir.display()))?;
+        println!("landed {bookmark} and removed its workspaces; the bookmark stays");
+    } else {
+        session.status = Status::Landed;
+        session.save()?;
+        println!("landed {bookmark}; {} stays on disk", session.dir.display());
+    }
+    Ok(())
+}
+
+/// `muster drop <bookmark> --yes`
+///
+/// Discards the workspaces and the bookmark they carry.
+pub fn drop(bookmark: &str, yes: bool) -> Result<(), String> {
+    let session = load_session(bookmark)?;
+    if !yes {
+        confirm(bookmark)?;
+    }
+
+    for ws in &session.workspaces {
+        detach(ws)?;
+        if let Err(e) = backend::delete_bookmark(ws.backend, &ws.repo, bookmark) {
+            eprintln!("muster: {e}");
+        }
+    }
+    fs::remove_dir_all(&session.dir)
+        .map_err(|e| format!("cannot remove {}: {e}", session.dir.display()))?;
+    println!("dropped {bookmark}");
+    Ok(())
+}
+
+fn confirm(bookmark: &str) -> Result<(), String> {
+    if !io::stdin().is_terminal() {
+        return Err(format!(
+            "drop discards the work in {bookmark}; pass --yes to confirm"
+        ));
+    }
+    print!("discard the work in {bookmark}? type the bookmark to confirm: ");
+    io::stdout().flush().ok();
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("cannot read the answer: {e}"))?;
+    if answer.trim() == bookmark {
+        Ok(())
+    } else {
+        Err("not confirmed".to_string())
+    }
+}

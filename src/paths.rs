@@ -1,0 +1,181 @@
+//! Where sessions live, and how a repository argument becomes a path.
+
+use std::env;
+use std::path::{Path, PathBuf};
+
+/// The home directory, which every default below hangs off.
+pub fn home() -> PathBuf {
+    env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// The directory holding one subdirectory per session.
+///
+/// `MUSTER_SESSIONS_DIR` overrides it, which is how a test run stays out of
+/// the real one.
+pub fn sessions_root() -> PathBuf {
+    match env::var_os("MUSTER_SESSIONS_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => home().join("sessions"),
+    }
+}
+
+/// The directories a bare repository name is looked up in, most specific
+/// first. `MUSTER_REPO_ROOTS` replaces the list, colon separated.
+pub fn repo_roots() -> Vec<PathBuf> {
+    match env::var_os("MUSTER_REPO_ROOTS") {
+        Some(raw) => env::split_paths(&raw).collect(),
+        None => vec![home().join("code"), home()],
+    }
+}
+
+/// The session directory for a bookmark.
+pub fn session_dir(root: &Path, bookmark: &str) -> PathBuf {
+    root.join(bookmark)
+}
+
+/// The bookmark of the session a path sits in, if it sits in one.
+///
+/// Only the component directly under the sessions root names a session, so a
+/// path deep inside a workspace resolves to the same session as the workspace
+/// directory itself.
+pub fn session_of(path: &Path, root: &Path) -> Option<String> {
+    let rest = path.strip_prefix(root).ok()?;
+    let first = rest.components().next()?;
+    Some(first.as_os_str().to_string_lossy().into_owned())
+}
+
+/// Turns a repository argument into a path.
+///
+/// An argument carrying a separator, or naming a directory in the working
+/// directory, is a path. A bare name is looked up in the repository roots.
+/// `is_repo` decides what counts as a repository, so the lookup can be tested
+/// without a filesystem full of repositories.
+pub fn resolve_repo(
+    arg: &str,
+    cwd: &Path,
+    roots: &[PathBuf],
+    is_repo: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    let looks_like_path = arg.contains('/') || arg.starts_with('~') || arg == "." || arg == "..";
+
+    if looks_like_path {
+        let expanded = if let Some(rest) = arg.strip_prefix("~/") {
+            home().join(rest)
+        } else {
+            cwd.join(arg)
+        };
+        return if is_repo(&expanded) {
+            Ok(expanded)
+        } else {
+            Err(format!("{} is not a repository", expanded.display()))
+        };
+    }
+
+    let mut tried = Vec::new();
+    for base in std::iter::once(cwd.to_path_buf()).chain(roots.iter().cloned()) {
+        let candidate = base.join(arg);
+        if is_repo(&candidate) {
+            return Ok(candidate);
+        }
+        tried.push(candidate.display().to_string());
+    }
+    Err(format!(
+        "no repository named {arg:?}; looked in {}",
+        tried.join(", ")
+    ))
+}
+
+/// The repository the caller stands in, found by walking up from `start`.
+pub fn enclosing_repo(start: &Path, is_repo: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut here = Some(start);
+    while let Some(dir) = here {
+        if is_repo(dir) {
+            return Some(dir.to_path_buf());
+        }
+        here = dir.parent();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nothing_is_a_repo(_: &Path) -> bool {
+        false
+    }
+
+    #[test]
+    fn a_workspace_path_names_its_session() {
+        let root = PathBuf::from("/home/toph/sessions");
+        assert_eq!(
+            session_of(
+                Path::new("/home/toph/sessions/feat-x/erker-feat-x/src"),
+                &root
+            ),
+            Some("feat-x".to_string())
+        );
+        assert_eq!(
+            session_of(Path::new("/home/toph/sessions/feat-x"), &root),
+            Some("feat-x".to_string())
+        );
+    }
+
+    #[test]
+    fn outside_the_root_names_no_session() {
+        let root = PathBuf::from("/home/toph/sessions");
+        assert_eq!(session_of(Path::new("/home/toph/code/erker"), &root), None);
+        assert_eq!(session_of(&root, &root), None);
+    }
+
+    #[test]
+    fn a_bare_name_is_looked_up_in_the_roots() {
+        let roots = vec![
+            PathBuf::from("/home/toph/code"),
+            PathBuf::from("/home/toph"),
+        ];
+        let is_repo = |p: &Path| p == Path::new("/home/toph/code/erker");
+        assert_eq!(
+            resolve_repo("erker", Path::new("/tmp"), &roots, &is_repo),
+            Ok(PathBuf::from("/home/toph/code/erker"))
+        );
+    }
+
+    #[test]
+    fn the_working_directory_wins_over_the_roots() {
+        let roots = vec![PathBuf::from("/home/toph/code")];
+        let is_repo =
+            |p: &Path| p == Path::new("/work/erker") || p == Path::new("/home/toph/code/erker");
+        assert_eq!(
+            resolve_repo("erker", Path::new("/work"), &roots, &is_repo),
+            Ok(PathBuf::from("/work/erker"))
+        );
+    }
+
+    #[test]
+    fn a_relative_path_resolves_against_the_working_directory() {
+        let is_repo = |p: &Path| p == Path::new("/work/sub/erker");
+        assert_eq!(
+            resolve_repo("sub/erker", Path::new("/work"), &[], &is_repo),
+            Ok(PathBuf::from("/work/sub/erker"))
+        );
+    }
+
+    #[test]
+    fn an_unknown_name_reports_where_it_looked() {
+        let roots = vec![PathBuf::from("/home/toph/code")];
+        let err = resolve_repo("nope", Path::new("/work"), &roots, &nothing_is_a_repo).unwrap_err();
+        assert!(err.contains("/work/nope"), "{err}");
+        assert!(err.contains("/home/toph/code/nope"), "{err}");
+    }
+
+    #[test]
+    fn the_enclosing_repository_is_the_nearest_ancestor() {
+        let is_repo = |p: &Path| p == Path::new("/home/toph/code/erker");
+        assert_eq!(
+            enclosing_repo(Path::new("/home/toph/code/erker/src/deep"), &is_repo),
+            Some(PathBuf::from("/home/toph/code/erker"))
+        );
+        assert_eq!(enclosing_repo(Path::new("/home/toph"), &is_repo), None);
+    }
+}
