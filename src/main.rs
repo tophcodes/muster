@@ -6,6 +6,7 @@
 
 mod backend;
 mod cmds;
+mod handoff;
 mod herdr;
 mod hook;
 mod names;
@@ -42,6 +43,10 @@ enum Command {
         /// converting it with `jj git init --colocate`.
         #[arg(long)]
         no_colocate: bool,
+        /// Keep the conversation in the pane it is in. The move costs
+        /// whatever the agent has not yet written to its transcript.
+        #[arg(long)]
+        no_handoff: bool,
     },
     /// Add a repository to the session the working directory belongs to.
     Add {
@@ -60,6 +65,22 @@ enum Command {
         /// Also detach the workspaces and remove the session directory.
         #[arg(long)]
         purge: bool,
+    },
+    /// The detached half of the move into a new pane. Started by `adopt`.
+    #[command(hide = true)]
+    Handoff {
+        #[arg(long)]
+        old_pane: String,
+        #[arg(long)]
+        old_pid: u32,
+        #[arg(long)]
+        new_pane: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        log: std::path::PathBuf,
     },
     /// Hooks Claude Code calls into.
     Hook {
@@ -90,11 +111,29 @@ fn main() -> ExitCode {
             bookmark,
             repos,
             no_colocate,
-        } => cmds::adopt(bookmark, repos, !no_colocate),
+            no_handoff,
+        } => cmds::adopt(bookmark, repos, !no_colocate, !no_handoff),
         Command::Add { repos, no_colocate } => cmds::add(repos, !no_colocate),
         Command::Ls { json } => cmds::ls(*json),
         Command::Land { bookmark, purge } => cmds::land(bookmark, *purge),
         Command::Drop { bookmark, yes } => cmds::drop(bookmark, *yes),
+        Command::Handoff {
+            old_pane,
+            old_pid,
+            new_pane,
+            session,
+            name,
+            log,
+        } => handoff::run(
+            &handoff::Handoff {
+                old_pane: old_pane.clone(),
+                old_pid: *old_pid,
+                new_pane: new_pane.clone(),
+                session: session.clone(),
+                name: name.clone(),
+            },
+            log,
+        ),
         Command::Hook { event } => match event {
             HookEvent::PreToolUse => hook::pretooluse(),
         },

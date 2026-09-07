@@ -52,6 +52,31 @@ pub fn workspace_dir_name(repo: &str, bookmark: &str) -> String {
     format!("{repo}-{bookmark}")
 }
 
+/// A bookmark reduced to what herdr accepts as an agent name: one to
+/// thirty-two characters of lowercase letters, digits, `-` and `_`, starting
+/// with a letter.
+pub fn agent_slug(bookmark: &str) -> String {
+    let mut slug = String::new();
+    for c in bookmark.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    let slug = match slug.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => slug,
+        _ => format!("s-{slug}"),
+    };
+    slug.chars()
+        .take(32)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
 /// The short name of a repository, which is the directory it lives in.
 pub fn repo_name(repo: &Path) -> Option<String> {
     repo.file_name().map(|n| n.to_string_lossy().into_owned())
@@ -95,6 +120,26 @@ mod tests {
     #[test]
     fn workspace_directory_joins_repo_and_bookmark() {
         assert_eq!(workspace_dir_name("erker", "feat-x"), "erker-feat-x");
+    }
+
+    #[test]
+    fn an_agent_name_keeps_what_herdr_accepts() {
+        assert_eq!(agent_slug("feat-x"), "feat-x");
+        assert_eq!(agent_slug("Fix_42"), "fix_42");
+    }
+
+    #[test]
+    fn an_agent_name_replaces_what_herdr_rejects() {
+        assert_eq!(agent_slug("muster.v2"), "muster-v2");
+        assert_eq!(agent_slug("ae-uber"), "ae-uber");
+        assert_eq!(agent_slug("2fa"), "s-2fa");
+        assert_eq!(agent_slug("ueber"), "ueber");
+    }
+
+    #[test]
+    fn an_agent_name_stays_within_the_length_herdr_takes() {
+        let long = agent_slug(&"a".repeat(60));
+        assert_eq!(long.len(), 32);
     }
 
     #[test]

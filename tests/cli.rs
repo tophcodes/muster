@@ -17,6 +17,9 @@ struct Sandbox {
     /// What muster calls as herdr. A stand-in by default, so a test can read
     /// back what muster asked herdr to do.
     herdr: PathBuf,
+    /// What the caller looks like to the handoff. Empty means a plain shell,
+    /// which is what keeps the rest of the suite out of the handoff path.
+    agent_env: Vec<(String, String)>,
 }
 
 impl Sandbox {
@@ -44,23 +47,25 @@ impl Sandbox {
         )
         .unwrap();
 
-        // Records every call and answers `create` in the shape herdr answers
-        // it in, so registration and closing are both observable.
         let herdr = root.join("herdr");
-        fs::write(
-            &herdr,
-            "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> \"$HERDR_LOG\"\n\
-             if [ \"$2\" = create ]; then\n\
-             \techo '{\"result\":{\"workspace\":{\"workspace_id\":\"w1\"}}}'\n\
-             else\n\
-             \techo '{\"result\":{\"type\":\"ok\"}}'\n\
-             fi\n",
-        )
-        .unwrap();
+        fs::write(&herdr, include_str!("fake-herdr.sh")).unwrap();
         fs::set_permissions(&herdr, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
-        Sandbox { root, herdr }
+        Sandbox {
+            root,
+            herdr,
+            agent_env: Vec::new(),
+        }
+    }
+
+    /// Makes the sandbox look like a Claude Code conversation in a herdr pane,
+    /// with `pid` as the process holding it.
+    fn as_claude_pane(&mut self, pid: u32) {
+        self.agent_env = vec![
+            ("HERDR_PANE_ID".into(), "w0:p1".into()),
+            ("CLAUDE_CODE_SESSION_ID".into(), "s-1".into()),
+            ("FAKE_CLAUDE_PID".into(), pid.to_string()),
+        ];
     }
 
     /// Points muster at a herdr that is not installed.
@@ -132,8 +137,43 @@ impl Sandbox {
             .env("MUSTER_REPO_ROOTS", self.code())
             .env("MUSTER_HERDR", &self.herdr)
             .env("HERDR_LOG", self.root.join("herdr.log"))
+            // The suite runs inside a herdr pane and inside a Claude Code
+            // conversation of its own. Neither may reach the child, or every
+            // adopt would try to move this very session.
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .envs(self.agent_env.iter().cloned())
             .output()
             .unwrap()
+    }
+
+    /// Runs the detached half in the foreground, where a test can watch it.
+    fn handoff(&self, pid: u32, close_kills: bool, delay_secs: u32) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_muster"))
+            .args(["handoff", "--old-pane", "w0:p1", "--old-pid"])
+            .arg(pid.to_string())
+            .args([
+                "--new-pane",
+                "w1:p1",
+                "--session",
+                "s-1",
+                "--name",
+                "feat-x",
+            ])
+            .arg("--log")
+            .arg(self.root.join("handoff.log"))
+            .env("MUSTER_HERDR", &self.herdr)
+            .env("HERDR_LOG", self.root.join("herdr.log"))
+            .env("FAKE_CLAUDE_PID", pid.to_string())
+            .env("FAKE_CLOSE_KILLS", if close_kills { "1" } else { "0" })
+            .env("FAKE_CLOSE_DELAY", delay_secs.to_string())
+            .env("MUSTER_HANDOFF_TIMEOUT_MS", "6000")
+            .output()
+            .unwrap()
+    }
+
+    fn handoff_log(&self) -> String {
+        fs::read_to_string(self.root.join("handoff.log")).unwrap_or_default()
     }
 
     /// Runs muster with a payload on stdin and returns what it printed.
@@ -594,4 +634,141 @@ fn a_relative_climb_back_into_a_checkout_does_not_evade_the_gate() {
 
     assert!(!out.is_empty(), "a climb out of the session must be denied");
     denial(&out);
+}
+
+/// A real process to wait on, so the handoff is tested against the operating
+/// system rather than against a mock of it.
+fn victim() -> std::process::Child {
+    Command::new("sleep").arg("60").spawn().unwrap()
+}
+
+/// The order the calls arrived in, one per line.
+fn order(log: &str) -> Vec<&str> {
+    log.lines().collect()
+}
+
+fn position(log: &str, needle: &str) -> Option<usize> {
+    order(log).iter().position(|line| line.contains(needle))
+}
+
+#[test]
+fn the_handoff_closes_the_old_pane_waits_for_it_to_die_then_resumes() {
+    let sandbox = Sandbox::new("handoff-order");
+    let mut old = victim();
+    let started = std::time::Instant::now();
+
+    let out = sandbox.handoff(old.id(), true, 2);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let elapsed = started.elapsed();
+    let _ = old.wait();
+
+    let log = sandbox.herdr_log();
+    let close = position(&log, "pane close w0:p1").expect(&log);
+    let start = position(&log, "agent start feat-x").expect(&log);
+    assert!(
+        close < start,
+        "the old pane closes before the new one starts:\n{log}"
+    );
+    assert!(
+        log.contains("agent start feat-x --kind claude --pane w1:p1 -- --resume s-1"),
+        "{log}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "the resume waited for the old process rather than racing it: {elapsed:?}"
+    );
+
+    let own = sandbox.handoff_log();
+    assert!(own.contains("is gone"), "{own}");
+    assert!(own.contains("resumed s-1"), "{own}");
+}
+
+#[test]
+fn the_handoff_refuses_to_resume_beside_a_process_that_will_not_die() {
+    let sandbox = Sandbox::new("handoff-refuse");
+    let mut old = victim();
+
+    let out = sandbox.handoff(old.id(), false, 0);
+    assert!(!out.status.success(), "a second writer must not be started");
+    let _ = old.kill();
+    let _ = old.wait();
+
+    let log = sandbox.herdr_log();
+    assert!(log.contains("pane close"), "{log}");
+    assert!(
+        !log.contains("agent start"),
+        "no agent may start while the old one lives:\n{log}"
+    );
+    let own = sandbox.handoff_log();
+    assert!(own.contains("refusing to resume"), "{own}");
+    assert!(own.contains("herdr agent start feat-x"), "{own}");
+}
+
+#[test]
+fn adopt_from_a_plain_shell_does_not_touch_any_pane() {
+    let sandbox = Sandbox::new("handoff-shell");
+    sandbox.jj_repo("alpha");
+
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+
+    let log = sandbox.herdr_log();
+    assert!(log.contains("workspace create"), "{log}");
+    assert!(
+        !log.contains("pane close"),
+        "a shell has no conversation to move:\n{log}"
+    );
+}
+
+#[test]
+fn no_handoff_keeps_the_conversation_where_it_is() {
+    let mut sandbox = Sandbox::new("handoff-optout");
+    let mut old = victim();
+    sandbox.as_claude_pane(old.id());
+    sandbox.jj_repo("alpha");
+
+    sandbox.ok(
+        &sandbox.code(),
+        &["adopt", "feat-x", "alpha", "--no-handoff"],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let log = sandbox.herdr_log();
+    assert!(!log.contains("pane close"), "{log}");
+    let _ = old.kill();
+    let _ = old.wait();
+}
+
+#[test]
+fn adopt_inside_a_claude_pane_moves_the_conversation() {
+    let mut sandbox = Sandbox::new("handoff-adopt");
+    let mut old = victim();
+    sandbox.as_claude_pane(old.id());
+    sandbox.jj_repo("alpha");
+
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+
+    // The move runs detached, so the assertion waits for it rather than
+    // assuming it already happened.
+    let mut log = String::new();
+    for _ in 0..100 {
+        log = sandbox.herdr_log();
+        if log.contains("agent start") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = old.wait();
+
+    let create = position(&log, "workspace create").expect(&log);
+    let close = position(&log, "pane close w0:p1").expect(&log);
+    let start = position(&log, "agent start feat-x").expect(&log);
+    assert!(
+        create < close && close < start,
+        "create, then close the old pane, then resume:\n{log}"
+    );
+    assert!(log.contains("-- --resume s-1"), "{log}");
 }

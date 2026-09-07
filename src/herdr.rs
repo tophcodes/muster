@@ -19,9 +19,14 @@ fn binary() -> String {
     std::env::var("MUSTER_HERDR").unwrap_or_else(|_| "herdr".to_string())
 }
 
-/// Registers a workspace and returns the herdr workspace id when herdr
-/// answered with one.
-pub fn register(path: &Path, label: &str) -> Option<String> {
+/// A workspace herdr made, and the pane sitting in it at a shell prompt.
+pub struct Registered {
+    pub workspace_id: String,
+    pub pane_id: String,
+}
+
+/// Registers a workspace and reports what herdr made of it.
+pub fn register(path: &Path, label: &str) -> Option<Registered> {
     let out = Command::new(binary())
         .args(["workspace", "create"])
         .arg("--cwd")
@@ -37,9 +42,63 @@ pub fn register(path: &Path, label: &str) -> Option<String> {
         return None;
     }
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    body.pointer("/result/workspace/workspace_id")?
-        .as_str()
-        .map(str::to_string)
+    let text = |pointer: &str| {
+        body.pointer(pointer)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    Some(Registered {
+        workspace_id: text("/result/workspace/workspace_id")?,
+        pane_id: text("/result/root_pane/pane_id")?,
+    })
+}
+
+/// The process id of the Claude Code that owns a pane.
+///
+/// `None` for a shell prompt and for every other agent, which is what keeps
+/// `--resume` away from a kind that has no such flag.
+pub fn claude_pid(pane: &str) -> Option<u32> {
+    let out = Command::new(binary())
+        .args(["pane", "process-info", "--pane", pane])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let processes = body
+        .pointer("/result/process_info/foreground_processes")?
+        .as_array()?;
+    processes.iter().find_map(|process| {
+        let argv0 = process.pointer("/argv/0")?.as_str()?;
+        let program = Path::new(argv0).file_name()?.to_str()?;
+        (program == "claude").then(|| process.get("pid")?.as_u64().map(|p| p as u32))?
+    })
+}
+
+/// Closes a pane, which hangs up whatever runs in it. Closing the last pane of
+/// a workspace takes the workspace with it.
+pub fn pane_close(pane: &str) {
+    let _ = Command::new(binary())
+        .args(["pane", "close", pane])
+        .output();
+}
+
+/// Resumes a Claude Code conversation in a pane sitting at a shell prompt.
+pub fn agent_start(name: &str, pane: &str, session: &str) -> Result<(), String> {
+    let out = Command::new(binary())
+        .args(["agent", "start", name, "--kind", "claude", "--pane", pane])
+        .args(["--", "--resume", session])
+        .output()
+        .map_err(|e| format!("herdr could not be run: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "herdr agent start failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
 }
 
 /// Closes a registered workspace, so a discarded session leaves no pane

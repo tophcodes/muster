@@ -36,6 +36,9 @@ muster drop <bookmark> --yes          discard the workspaces and their work
 `adopt` without a repository argument adopts the repository the caller stands
 in. `add` finds its session from the working directory.
 
+`adopt` also moves the conversation that ran it into the new workspace; see
+below. `--no-handoff` keeps it where it is.
+
 `land` refuses while any workspace holds uncommitted work. It never touches the
 checkout a workspace was cut from, never merges and never pushes. Merging and
 publishing stay manual by decision.
@@ -54,6 +57,48 @@ A Jujutsu workspace cut from a colocated repository carries no `.git`, so every
 git command inside it fails. Each workspace therefore holds
 `.muster/WORKSPACE.md` naming the Jujutsu equivalents. That directory ignores
 itself, so it never shows up as uncommitted work.
+
+## Moving the conversation
+
+A process cannot change pane, because it holds a pseudo-terminal that nothing
+else can take over. What moves is the conversation: the agent is resumed by id
+in the pane of the new workspace, and the pane it came from is closed. The old
+workspace empties and disappears with its last pane, so a workspace several
+agents share shrinks visibly as each of them isolates.
+
+The move happens when all of these hold, and otherwise `adopt` prints the path
+and stops:
+
+- `HERDR_PANE_ID` names a pane, so there is a workspace to leave.
+- `CLAUDE_CODE_SESSION_ID` names a conversation, so there is something to
+  resume.
+- herdr reports a `claude` process in that pane. Only Claude Code is ever
+  handed `--resume`; a codex, a plain shell or anything else keeps its pane.
+- herdr registered the new workspace, so there is a pane to arrive in.
+
+The agent running `adopt` is the process that gets closed, so it cannot
+perform the move itself. It starts a detached copy of muster in a session of
+its own, which closes the old pane, waits for that process to leave, and only
+then resumes the conversation. Two processes writing one transcript is the
+failure this rules out, so the wait is on the operating system rather than on
+an assumption, and the handoff refuses to resume rather than start a second
+writer. What it did lands in `handoff.log` in the session directory, because
+the pane it would otherwise print to is gone.
+
+A session spanning several repositories moves into the workspace of the first
+one.
+
+### What the move costs
+
+The conversation is always mid-turn when it hands over, because running
+`muster adopt` is what it is doing. Whatever the agent has produced and not
+yet written to its transcript is lost, and the tool result for the `adopt`
+call itself never arrives. Resuming a transcript that ends in an unanswered
+tool call works, and the conversation continues. `--no-handoff` is there for
+when that trade is the wrong one.
+
+The transcript stays in the project directory of the checkout the
+conversation started in. Only the working directory changes.
 
 ## The write gate
 

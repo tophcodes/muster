@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::backend::{self, Backend};
+use crate::handoff;
 use crate::herdr;
 use crate::names;
 use crate::notes;
@@ -39,7 +40,9 @@ fn wanted_repos(args: &[String]) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
-fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<(), String> {
+/// Adopts one repository and reports the herdr pane its workspace got, which
+/// is where a conversation would be resumed.
+fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<Option<String>, String> {
     let repo_name = names::repo_name(repo).ok_or("a repository needs a directory name")?;
     let name = names::workspace_dir_name(&repo_name, &session.bookmark);
     let path = session.dir.join(&name);
@@ -54,23 +57,29 @@ fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<(), S
     backend::add_workspace(backend, repo, &path, &name, &session.bookmark)?;
     notes::write(&path, backend, &name, repo, &session.bookmark)?;
 
-    let herdr_id = herdr::register(&path, &session.bookmark);
-    if herdr_id.is_none() {
+    let registered = herdr::register(&path, &session.bookmark);
+    if registered.is_none() {
         eprintln!("muster: herdr did not register {name}; the workspace works without it");
     }
+    let pane = registered.as_ref().map(|r| r.pane_id.clone());
 
     session.workspaces.push(Workspace {
         repo: repo.to_path_buf(),
         path,
         name,
         backend,
-        herdr_id,
+        herdr_id: registered.map(|r| r.workspace_id),
     });
-    Ok(())
+    Ok(pane)
 }
 
 /// `muster adopt <bookmark> [<repo>...]`
-pub fn adopt(bookmark: &str, repos: &[String], colocate: bool) -> Result<(), String> {
+pub fn adopt(
+    bookmark: &str,
+    repos: &[String],
+    colocate: bool,
+    handoff: bool,
+) -> Result<(), String> {
     names::validate_bookmark(bookmark)?;
     let root = paths::sessions_root();
     let dir = paths::session_dir(&root, bookmark);
@@ -89,16 +98,48 @@ pub fn adopt(bookmark: &str, repos: &[String], colocate: bool) -> Result<(), Str
     };
 
     let repos = wanted_repos(repos)?;
+    // A session can span several repositories, and a conversation can only be
+    // in one pane; it moves into the first workspace of the session.
+    let mut landing = None;
     for repo in &repos {
         if session.holds(repo) {
             println!("{} is already in {bookmark}", repo.display());
             continue;
         }
-        adopt_one(&mut session, repo, colocate)?;
+        let pane = adopt_one(&mut session, repo, colocate)?;
+        landing = landing.or(pane);
     }
     session.save()?;
     report(&session);
+
+    if handoff {
+        hand_over(&session, landing.as_deref());
+    }
     Ok(())
+}
+
+/// Moves the calling conversation into the session, when there is one to move.
+///
+/// The caller is the process that gets closed, so this only starts the
+/// detached half and returns. Everything it reports afterwards goes to the
+/// log in the session directory, because the pane it would print to is gone.
+fn hand_over(session: &Session, landing: Option<&str>) {
+    let origin = handoff::Origin::from_env();
+    let claude = origin.pane.as_deref().and_then(herdr::claude_pid);
+    let name = names::agent_slug(&session.bookmark);
+
+    let Some(plan) = handoff::plan(&origin, claude, landing, &name) else {
+        return;
+    };
+    let log = session.dir.join("handoff.log");
+    match handoff::spawn(&plan, &log) {
+        Ok(()) => println!(
+            "moving this session into {}; this pane closes now, \
+             and the conversation resumes there",
+            plan.new_pane
+        ),
+        Err(e) => eprintln!("muster: {e}; staying in this pane"),
+    }
 }
 
 /// `muster add <repo>...`
