@@ -12,13 +12,17 @@
 use std::path::Path;
 use std::process::Command;
 
+/// The herdr command line. Named through the environment so a test run can
+/// point muster at a binary that is not there and exercise the absent-herdr
+/// path.
+fn binary() -> String {
+    std::env::var("MUSTER_HERDR").unwrap_or_else(|_| "herdr".to_string())
+}
+
 /// Registers a workspace and returns the herdr workspace id when herdr
 /// answered with one.
 pub fn register(path: &Path, label: &str) -> Option<String> {
-    // Named through the environment so a test run can point muster at a
-    // binary that is not there and exercise the absent-herdr path.
-    let program = std::env::var("MUSTER_HERDR").unwrap_or_else(|_| "herdr".to_string());
-    let out = Command::new(program)
+    let out = Command::new(binary())
         .args(["workspace", "create"])
         .arg("--cwd")
         .arg(path)
@@ -36,4 +40,12 @@ pub fn register(path: &Path, label: &str) -> Option<String> {
     body.pointer("/result/workspace/workspace_id")?
         .as_str()
         .map(str::to_string)
+}
+
+/// Closes a registered workspace, so a discarded session leaves no pane
+/// behind. Silent when herdr is absent or the workspace is already gone.
+pub fn close(id: &str) {
+    let _ = Command::new(binary())
+        .args(["workspace", "close", id])
+        .output();
 }

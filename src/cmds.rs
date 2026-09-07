@@ -248,6 +248,13 @@ fn load_session(bookmark: &str) -> Result<Session, String> {
     Session::load(&dir)
 }
 
+/// Closes the pane the workspace was registered as, best effort.
+fn close_pane(ws: &Workspace) {
+    if let Some(id) = &ws.herdr_id {
+        herdr::close(id);
+    }
+}
+
 fn detach(ws: &Workspace) -> Result<(), String> {
     backend::forget_workspace(ws.backend, &ws.repo, &ws.path, &ws.name)?;
     if ws.path.exists() {
@@ -281,13 +288,17 @@ pub fn land(bookmark: &str, purge: bool) -> Result<(), String> {
     }
 
     if purge {
+        // The directory goes, so the pane goes with it.
         for ws in &session.workspaces {
             detach(ws)?;
+            close_pane(ws);
         }
         fs::remove_dir_all(&session.dir)
             .map_err(|e| format!("cannot remove {}: {e}", session.dir.display()))?;
         println!("landed {bookmark} and removed its workspaces; the bookmark stays");
     } else {
+        // The workspaces and their herdr panes stay: the transcript in a pane
+        // is often the reason to come back to a landed session.
         session.status = Status::Landed;
         session.save()?;
         println!("landed {bookmark}; {} stays on disk", session.dir.display());
@@ -309,6 +320,7 @@ pub fn drop(bookmark: &str, yes: bool) -> Result<(), String> {
         if let Err(e) = backend::delete_bookmark(ws.backend, &ws.repo, bookmark) {
             eprintln!("muster: {e}");
         }
+        close_pane(ws);
     }
     fs::remove_dir_all(&session.dir)
         .map_err(|e| format!("cannot remove {}: {e}", session.dir.display()))?;
