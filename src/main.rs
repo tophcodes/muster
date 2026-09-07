@@ -7,6 +7,7 @@
 mod backend;
 mod cmds;
 mod herdr;
+mod hook;
 mod names;
 mod notes;
 mod paths;
@@ -60,6 +61,11 @@ enum Command {
         #[arg(long)]
         purge: bool,
     },
+    /// Hooks Claude Code calls into.
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
     /// Discard a session's workspaces, its bookmark and the work on it.
     Drop {
         bookmark: String,
@@ -67,6 +73,14 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum HookEvent {
+    /// Read a PreToolUse payload on stdin and deny a write aimed at one of
+    /// the human's own checkouts. Every other call passes without a decision.
+    #[command(name = "pretooluse")]
+    PreToolUse,
 }
 
 fn main() -> ExitCode {
@@ -81,6 +95,9 @@ fn main() -> ExitCode {
         Command::Ls { json } => cmds::ls(*json),
         Command::Land { bookmark, purge } => cmds::land(bookmark, *purge),
         Command::Drop { bookmark, yes } => cmds::drop(bookmark, *yes),
+        Command::Hook { event } => match event {
+            HookEvent::PreToolUse => hook::pretooluse(),
+        },
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

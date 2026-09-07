@@ -14,6 +14,9 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 struct Sandbox {
     root: PathBuf,
+    /// What muster calls as herdr. A stand-in by default, so a test can read
+    /// back what muster asked herdr to do.
+    herdr: PathBuf,
 }
 
 impl Sandbox {
@@ -40,7 +43,33 @@ impl Sandbox {
             "[user]\nname = \"muster test\"\nemail = \"muster@localhost\"\n",
         )
         .unwrap();
-        Sandbox { root }
+
+        // Records every call and answers `create` in the shape herdr answers
+        // it in, so registration and closing are both observable.
+        let herdr = root.join("herdr");
+        fs::write(
+            &herdr,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"$HERDR_LOG\"\n\
+             if [ \"$2\" = create ]; then\n\
+             \techo '{\"result\":{\"workspace\":{\"workspace_id\":\"w1\"}}}'\n\
+             else\n\
+             \techo '{\"result\":{\"type\":\"ok\"}}'\n\
+             fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&herdr, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+        Sandbox { root, herdr }
+    }
+
+    /// Points muster at a herdr that is not installed.
+    fn without_herdr(&mut self) {
+        self.herdr = self.root.join("no-such-herdr");
+    }
+
+    fn herdr_log(&self) -> String {
+        fs::read_to_string(self.root.join("herdr.log")).unwrap_or_default()
     }
 
     fn home(&self) -> PathBuf {
@@ -101,10 +130,37 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
             .env("MUSTER_SESSIONS_DIR", self.sessions())
             .env("MUSTER_REPO_ROOTS", self.code())
-            // No herdr in a test run. muster has to work anyway.
-            .env("MUSTER_HERDR", self.root.join("no-such-herdr"))
+            .env("MUSTER_HERDR", &self.herdr)
+            .env("HERDR_LOG", self.root.join("herdr.log"))
             .output()
             .unwrap()
+    }
+
+    /// Runs muster with a payload on stdin and returns what it printed.
+    fn feed(&self, cwd: &Path, args: &[&str], stdin: &str) -> String {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_muster"))
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", self.home())
+            .env("MUSTER_SESSIONS_DIR", self.sessions())
+            .env("MUSTER_REPO_ROOTS", self.code())
+            .env("MUSTER_HERDR", &self.herdr)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "the hook must always exit 0");
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     fn ok(&self, cwd: &Path, args: &[&str]) -> String {
@@ -332,4 +388,210 @@ fn a_bookmark_that_no_backend_accepts_is_refused_before_anything_is_created() {
     let err = sandbox.fails(&repo, &["adopt", "feat/x"]);
     assert!(err.contains("invalid bookmark name"), "{err}");
     assert!(!sandbox.sessions().join("feat").exists());
+}
+
+fn payload(tool: &str, field: &str, value: &str, cwd: &Path) -> String {
+    serde_json::json!({
+        "session_id": "s",
+        "cwd": cwd,
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": { field: value },
+    })
+    .to_string()
+}
+
+fn denial(out: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(body["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
+    body["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn adopt_registers_every_workspace_with_herdr() {
+    let sandbox = Sandbox::new("herdr-register");
+    sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+
+    let log = sandbox.herdr_log();
+    assert!(log.contains("workspace create"), "{log}");
+    assert!(log.contains("--label feat-x"), "{log}");
+    assert!(log.contains("--no-focus"), "{log}");
+    assert!(
+        !log.contains("worktree"),
+        "herdr worktree is git specific and must never be used: {log}"
+    );
+
+    let listing = sandbox.ok(&sandbox.code(), &["ls", "--json"]);
+    assert!(listing.contains("\"herdr_id\": \"w1\""), "{listing}");
+}
+
+#[test]
+fn adopt_works_when_herdr_is_not_installed() {
+    let mut sandbox = Sandbox::new("herdr-absent");
+    sandbox.without_herdr();
+    sandbox.jj_repo("alpha");
+
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+
+    assert!(sandbox.sessions().join("feat-x/alpha-feat-x").is_dir());
+    let listing = sandbox.ok(&sandbox.code(), &["ls", "--json"]);
+    assert!(listing.contains("\"herdr_id\": null"), "{listing}");
+}
+
+#[test]
+fn land_leaves_the_pane_open_and_purge_closes_it() {
+    let sandbox = Sandbox::new("herdr-land");
+    sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+
+    sandbox.ok(&sandbox.code(), &["land", "feat-x"]);
+    assert!(
+        !sandbox.herdr_log().contains("workspace close"),
+        "a landed session keeps its pane and the transcript in it"
+    );
+
+    let sandbox = Sandbox::new("herdr-purge");
+    sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    sandbox.ok(&sandbox.code(), &["land", "feat-x", "--purge"]);
+    assert!(
+        sandbox.herdr_log().contains("workspace close w1"),
+        "{}",
+        sandbox.herdr_log()
+    );
+}
+
+#[test]
+fn drop_closes_the_pane() {
+    let sandbox = Sandbox::new("herdr-drop");
+    sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+
+    sandbox.ok(&sandbox.code(), &["drop", "feat-x", "--yes"]);
+
+    assert!(
+        sandbox.herdr_log().contains("workspace close w1"),
+        "{}",
+        sandbox.herdr_log()
+    );
+}
+
+#[test]
+fn the_gate_denies_a_write_into_a_checkout_and_names_the_remedy() {
+    let sandbox = Sandbox::new("gate-deny");
+    let repo = sandbox.jj_repo("alpha");
+    let target = repo.join("src/a.rs");
+
+    let out = sandbox.feed(
+        &repo,
+        &["hook", "pretooluse"],
+        &payload("Write", "file_path", &target.display().to_string(), &repo),
+    );
+
+    let why = denial(&out);
+    assert!(why.contains("muster adopt <bookmark>"), "{why}");
+    assert!(why.contains(&repo.display().to_string()), "{why}");
+    assert!(
+        why.contains("<bookmark>/alpha-<bookmark>/src/a.rs"),
+        "{why}"
+    );
+}
+
+#[test]
+fn the_gate_stays_silent_about_a_write_inside_a_session() {
+    let sandbox = Sandbox::new("gate-session");
+    sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    let ws = sandbox.sessions().join("feat-x/alpha-feat-x");
+
+    let out = sandbox.feed(
+        &ws,
+        &["hook", "pretooluse"],
+        &payload(
+            "Write",
+            "file_path",
+            &ws.join("src/a.rs").display().to_string(),
+            &ws,
+        ),
+    );
+
+    assert_eq!(out, "", "a write in a session must not be decided on");
+}
+
+#[test]
+fn the_gate_stays_silent_about_a_write_outside_every_root() {
+    let sandbox = Sandbox::new("gate-outside");
+    let elsewhere = sandbox.home().join("notes.md");
+
+    let out = sandbox.feed(
+        &sandbox.home(),
+        &["hook", "pretooluse"],
+        &payload(
+            "Write",
+            "file_path",
+            &elsewhere.display().to_string(),
+            &sandbox.home(),
+        ),
+    );
+
+    assert_eq!(out, "");
+}
+
+#[test]
+fn the_gate_stays_silent_about_bash() {
+    let sandbox = Sandbox::new("gate-bash");
+    let repo = sandbox.jj_repo("alpha");
+
+    let out = sandbox.feed(
+        &repo,
+        &["hook", "pretooluse"],
+        &payload("Bash", "command", "sed -i s/a/b/ src/a.rs", &repo),
+    );
+
+    assert_eq!(out, "", "the gate does not parse shell");
+}
+
+#[test]
+fn a_symlink_into_a_checkout_does_not_evade_the_gate() {
+    let sandbox = Sandbox::new("gate-symlink");
+    sandbox.jj_repo("alpha");
+    let link = sandbox.root.join("shortcut");
+    std::os::unix::fs::symlink(sandbox.code(), &link).unwrap();
+    let target = link.join("alpha/src/a.rs");
+
+    let out = sandbox.feed(
+        &sandbox.home(),
+        &["hook", "pretooluse"],
+        &payload(
+            "Write",
+            "file_path",
+            &target.display().to_string(),
+            &sandbox.home(),
+        ),
+    );
+
+    assert!(!out.is_empty(), "a symlinked checkout write must be denied");
+    denial(&out);
+}
+
+#[test]
+fn a_relative_climb_back_into_a_checkout_does_not_evade_the_gate() {
+    let sandbox = Sandbox::new("gate-dotdot");
+    sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    let ws = sandbox.sessions().join("feat-x/alpha-feat-x");
+
+    let out = sandbox.feed(
+        &ws,
+        &["hook", "pretooluse"],
+        &payload("Write", "file_path", "../../../code/alpha/src/a.rs", &ws),
+    );
+
+    assert!(!out.is_empty(), "a climb out of the session must be denied");
+    denial(&out);
 }

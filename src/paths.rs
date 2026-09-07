@@ -21,11 +21,46 @@ pub fn sessions_root() -> PathBuf {
 
 /// The directories a bare repository name is looked up in, most specific
 /// first. `MUSTER_REPO_ROOTS` replaces the list, colon separated.
+///
+/// The same list is what the write gate treats as the human's own checkouts,
+/// so every entry has to be a directory that holds repositories and nothing
+/// else. The home directory is not one of them.
 pub fn repo_roots() -> Vec<PathBuf> {
     match env::var_os("MUSTER_REPO_ROOTS") {
         Some(raw) => env::split_paths(&raw).collect(),
-        None => vec![home().join("code"), home()],
+        None => vec![home().join("code"), home().join("infra")],
     }
+}
+
+/// The path with symlinks and `..` resolved, for a path that need not exist
+/// yet.
+///
+/// The operating system resolves as much of the path as exists, and the
+/// remaining components are applied to that answer. A write to a file about
+/// to be created therefore still lands at its true location, and a `..` that
+/// climbs out of a directory is followed rather than left in the string.
+pub fn resolve(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let mut base = resolve(parent);
+    match path.components().next_back() {
+        Some(std::path::Component::ParentDir) => {
+            base.pop();
+        }
+        Some(std::path::Component::Normal(name)) => base.push(name),
+        _ => {}
+    }
+    base
+}
+
+/// Whether `path` sits at or below `root`. Both are compared component by
+/// component, so a sibling whose name merely starts the same way is outside.
+pub fn is_under(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
 }
 
 /// The session directory for a bookmark.
@@ -167,6 +202,38 @@ mod tests {
         let err = resolve_repo("nope", Path::new("/work"), &roots, &nothing_is_a_repo).unwrap_err();
         assert!(err.contains("/work/nope"), "{err}");
         assert!(err.contains("/home/toph/code/nope"), "{err}");
+    }
+
+    #[test]
+    fn resolving_follows_a_climb_out_of_a_directory() {
+        assert_eq!(
+            resolve(Path::new("/nowhere/a/b/../../c/d.txt")),
+            PathBuf::from("/nowhere/c/d.txt")
+        );
+    }
+
+    #[test]
+    fn resolving_a_trailing_climb_leaves_the_directory() {
+        assert_eq!(
+            resolve(Path::new("/nowhere/a/b/..")),
+            PathBuf::from("/nowhere/a")
+        );
+    }
+
+    #[test]
+    fn resolving_follows_a_symlink_the_filesystem_knows() {
+        let base = std::env::temp_dir().join(format!("muster-resolve-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert_eq!(
+            resolve(&link.join("not-yet.txt")),
+            std::fs::canonicalize(&real).unwrap().join("not-yet.txt")
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
