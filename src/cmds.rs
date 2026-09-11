@@ -326,7 +326,11 @@ fn detach(ws: &Workspace) -> Result<(), String> {
 /// Merging and publishing stay manual.
 pub fn land(bookmark: &str, purge: bool) -> Result<(), String> {
     let mut session = load_session(bookmark)?;
-    if session.status == Status::Landed {
+    let already = session.status == Status::Landed;
+    // Landing keeps the workspaces, and the decision to let them go comes
+    // later as often as not: the transcript got read, the directory is done
+    // with. `--purge` is that second step, so it works on a landed session.
+    if already && !purge {
         return Err(format!("session {bookmark} was already landed"));
     }
 
@@ -351,7 +355,11 @@ pub fn land(bookmark: &str, purge: bool) -> Result<(), String> {
         }
         fs::remove_dir_all(&session.dir)
             .map_err(|e| format!("cannot remove {}: {e}", session.dir.display()))?;
-        println!("landed {bookmark} and removed its workspaces; the bookmark stays");
+        if already {
+            println!("removed the workspaces of {bookmark}; the bookmark stays");
+        } else {
+            println!("landed {bookmark} and removed its workspaces; the bookmark stays");
+        }
     } else {
         // The workspaces and their herdr panes stay: the transcript in a pane
         // is often the reason to come back to a landed session.

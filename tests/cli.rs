@@ -400,6 +400,47 @@ fn land_with_purge_removes_the_directory_and_keeps_the_bookmark() {
 }
 
 #[test]
+fn purge_still_works_on_a_session_that_was_landed_earlier() {
+    // Letting the workspaces go is a decision of its own, and it is usually
+    // made after the landing rather than with it.
+    let sandbox = Sandbox::new("purge-later");
+    let repo = sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    let session = sandbox.sessions().join("feat-x");
+    fs::write(session.join("alpha-feat-x/b.txt"), "work\n").unwrap();
+    sandbox.vcs(
+        &session.join("alpha-feat-x"),
+        "jj",
+        &["commit", "-m", "work"],
+    );
+
+    sandbox.ok(&sandbox.code(), &["land", "feat-x"]);
+    assert!(session.exists(), "landing alone keeps the directory");
+
+    let out = sandbox.ok(&sandbox.code(), &["land", "feat-x", "--purge"]);
+    assert!(out.contains("removed the workspaces"), "{out}");
+    assert!(!session.exists(), "the session directory is gone");
+    assert!(
+        bookmarks(&sandbox, &repo).contains("feat-x"),
+        "the bookmark stays behind"
+    );
+}
+
+#[test]
+fn landing_twice_without_purge_is_still_refused() {
+    let sandbox = Sandbox::new("land-twice");
+    sandbox.jj_repo("alpha");
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+
+    sandbox.ok(&sandbox.code(), &["land", "feat-x"]);
+    let out = sandbox.muster(&sandbox.code(), &["land", "feat-x"]);
+
+    assert!(!out.status.success(), "a second landing says nothing new");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("was already landed"), "{err}");
+}
+
+#[test]
 fn drop_discards_the_workspace_and_its_bookmark() {
     let sandbox = Sandbox::new("drop");
     let repo = sandbox.jj_repo("alpha");
