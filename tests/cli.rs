@@ -148,7 +148,13 @@ impl Sandbox {
     }
 
     /// Runs the detached half in the foreground, where a test can watch it.
-    fn handoff(&self, pid: u32, close_kills: bool, delay_secs: u32) -> Output {
+    fn handoff(
+        &self,
+        pid: u32,
+        close_kills: bool,
+        delay_secs: u32,
+        extra: &[(&str, &str)],
+    ) -> Output {
         Command::new(env!("CARGO_BIN_EXE_muster"))
             .args(["handoff", "--old-pane", "w0:p1", "--old-pid"])
             .arg(pid.to_string())
@@ -168,6 +174,7 @@ impl Sandbox {
             .env("FAKE_CLOSE_KILLS", if close_kills { "1" } else { "0" })
             .env("FAKE_CLOSE_DELAY", delay_secs.to_string())
             .env("MUSTER_HANDOFF_TIMEOUT_MS", "6000")
+            .envs(extra.iter().copied())
             .output()
             .unwrap()
     }
@@ -657,7 +664,7 @@ fn the_handoff_closes_the_old_pane_waits_for_it_to_die_then_resumes() {
     let mut old = victim();
     let started = std::time::Instant::now();
 
-    let out = sandbox.handoff(old.id(), true, 2);
+    let out = sandbox.handoff(old.id(), true, 2, &[]);
     assert!(
         out.status.success(),
         "{}",
@@ -692,7 +699,7 @@ fn the_handoff_refuses_to_resume_beside_a_process_that_will_not_die() {
     let sandbox = Sandbox::new("handoff-refuse");
     let mut old = victim();
 
-    let out = sandbox.handoff(old.id(), false, 0);
+    let out = sandbox.handoff(old.id(), false, 0, &[]);
     assert!(!out.status.success(), "a second writer must not be started");
     let _ = old.kill();
     let _ = old.wait();
@@ -706,6 +713,73 @@ fn the_handoff_refuses_to_resume_beside_a_process_that_will_not_die() {
     let own = sandbox.handoff_log();
     assert!(own.contains("refusing to resume"), "{own}");
     assert!(own.contains("herdr agent start feat-x"), "{own}");
+}
+
+#[test]
+fn a_pane_that_stays_busy_costs_the_move_and_nothing_else() {
+    let mut sandbox = Sandbox::new("handoff-busy");
+    let mut old = victim();
+    sandbox.as_claude_pane(old.id());
+    sandbox
+        .agent_env
+        .push(("FAKE_BUSY_PANE".into(), "w1:p1".into()));
+    sandbox
+        .agent_env
+        .push(("MUSTER_PROMPT_TIMEOUT_MS".into(), "400".into()));
+    sandbox.jj_repo("alpha");
+
+    let out = sandbox.muster(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    assert!(out.status.success(), "the workspace is still made");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("never came to a shell prompt"), "{err}");
+    assert!(err.contains("herdr agent start feat-x"), "{err}");
+
+    let log = sandbox.herdr_log();
+    assert!(log.contains("workspace create"), "{log}");
+    assert!(
+        !log.contains("pane close"),
+        "a conversation that cannot land keeps the pane it has:\n{log}"
+    );
+    assert!(!log.contains("agent start"), "{log}");
+
+    let _ = old.kill();
+    let _ = old.wait();
+}
+
+#[test]
+fn a_move_that_cannot_finish_leaves_the_command_in_the_new_pane() {
+    // The old pane is gone by this point, so the log nobody is looking at is
+    // not where the way out belongs.
+    let sandbox = Sandbox::new("handoff-stranded");
+    let mut old = victim();
+
+    let out = sandbox.handoff(
+        old.id(),
+        true,
+        0,
+        &[
+            ("FAKE_BUSY_PANE", "w1:p1"),
+            ("MUSTER_PROMPT_TIMEOUT_MS", "400"),
+        ],
+    );
+    assert!(!out.status.success(), "the move did not finish");
+    let _ = old.wait();
+
+    let log = sandbox.herdr_log();
+    // The typed-out command says "agent start" too, so only a call of its own
+    // counts here.
+    assert!(
+        !order(&log)
+            .iter()
+            .any(|line| line.starts_with("agent start")),
+        "{log}"
+    );
+    assert!(
+        log.contains("pane send-text w1:p1 herdr agent start feat-x"),
+        "the resume is typed where the human is looking:\n{log}"
+    );
+    let own = sandbox.handoff_log();
+    assert!(own.contains("resume by hand"), "{own}");
 }
 
 #[test]

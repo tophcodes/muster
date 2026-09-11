@@ -76,6 +76,49 @@ pub fn claude_pid(pane: &str) -> Option<u32> {
     })
 }
 
+/// Whether a pane sits at its shell prompt, which is the only state herdr
+/// starts an agent in.
+///
+/// A pane herdr has just made is not there yet: the shell is still coming up,
+/// and whatever it runs on the way counts as a foreground process. fish parks
+/// a seven-second `sleep` behind its upgrade notice, for one, and the refusal
+/// that follows costs the conversation its move.
+pub fn pane_at_prompt(pane: &str) -> bool {
+    let Ok(out) = Command::new(binary())
+        .args(["pane", "process-info", "--pane", pane])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return false;
+    };
+    let Some(info) = body.pointer("/result/process_info") else {
+        return false;
+    };
+    let Some(processes) = info.get("foreground_processes").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    match info.get("shell_pid").and_then(|v| v.as_u64()) {
+        Some(shell) => processes
+            .iter()
+            .all(|p| p.get("pid").and_then(|v| v.as_u64()) == Some(shell)),
+        // Without a shell to compare against, a single process is taken for it.
+        None => processes.len() <= 1,
+    }
+}
+
+/// Types a line into a pane without running it, so a resume the handoff could
+/// not finish waits where the human is looking rather than in a log.
+pub fn send_text(pane: &str, text: &str) {
+    let _ = Command::new(binary())
+        .args(["pane", "send-text", pane, text])
+        .output();
+}
+
 /// Closes a pane, which hangs up whatever runs in it. Closing the last pane of
 /// a workspace takes the workspace with it.
 pub fn pane_close(pane: &str) {

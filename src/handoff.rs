@@ -156,6 +156,40 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+/// How long a move waits for the pane it aims at to come to a shell prompt.
+/// `MUSTER_PROMPT_TIMEOUT_MS` overrides it.
+pub fn prompt_timeout() -> Duration {
+    let ms = std::env::var("MUSTER_PROMPT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15_000);
+    Duration::from_millis(ms)
+}
+
+/// The command that finishes a move muster could not finish itself.
+pub fn by_hand(plan: &Handoff) -> String {
+    format!(
+        "herdr agent start {} --kind claude --pane {} -- --resume {}",
+        plan.name, plan.new_pane, plan.session
+    )
+}
+
+/// Blocks until a pane is at its shell prompt, or reports that it never got
+/// there. herdr refuses to start an agent in a busy pane and spends no time
+/// waiting for one, so the waiting belongs here.
+pub fn await_prompt(pane: &str, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if herdr::pane_at_prompt(pane) {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Blocks until the process is gone, or reports that it never went.
 fn await_exit(pid: u32, limit: Duration) -> bool {
     let start = Instant::now();
@@ -191,16 +225,26 @@ pub fn run(plan: &Handoff, log: &Path) -> Result<(), String> {
     if !await_exit(plan.old_pid, wait_timeout()) {
         let message = format!(
             "pid {} is still running; refusing to resume {} beside it. \
-             Finish by hand once it is gone: herdr agent start {} --kind claude \
-             --pane {} -- --resume {}",
-            plan.old_pid, plan.session, plan.name, plan.new_pane, plan.session
+             Finish by hand once it is gone: {}",
+            plan.old_pid,
+            plan.session,
+            by_hand(plan)
         );
         note(log, &message);
         return Err(message);
     }
     note(log, &format!("pid {} is gone", plan.old_pid));
 
-    match herdr::agent_start(&plan.name, &plan.new_pane, &plan.session) {
+    // Closing the old pane took a moment, and the new one may have picked up
+    // work in it, so its state is read again rather than spending the only
+    // attempt on a stale answer.
+    let started = if await_prompt(&plan.new_pane, prompt_timeout()) {
+        herdr::agent_start(&plan.name, &plan.new_pane, &plan.session)
+    } else {
+        Err(format!("{} never came to a shell prompt", plan.new_pane))
+    };
+
+    match started {
         Ok(()) => {
             note(
                 log,
@@ -209,12 +253,12 @@ pub fn run(plan: &Handoff, log: &Path) -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
-            let message = format!(
-                "{e}; resume by hand: herdr agent start {} --kind claude --pane {} \
-                 -- --resume {}",
-                plan.name, plan.new_pane, plan.session
-            );
+            let message = format!("{e}; resume by hand: {}", by_hand(plan));
             note(log, &message);
+            // The pane the conversation came from is gone by now, so the log
+            // is out of reach. The command goes where the human is looking,
+            // unsent, so it takes one keystroke.
+            herdr::send_text(&plan.new_pane, &by_hand(plan));
             Err(message)
         }
     }

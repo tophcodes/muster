@@ -131,6 +131,21 @@ fn hand_over(session: &Session, landing: Option<&str>) {
     let Some(plan) = handoff::plan(&origin, claude, landing, &name) else {
         return;
     };
+
+    // Nothing is closed before the pane that would take the conversation can
+    // take it. A pane that never comes to a prompt costs the move and leaves
+    // the conversation where the human can still reach it, which is the half
+    // of this that must not fail.
+    if !handoff::await_prompt(&plan.new_pane, handoff::prompt_timeout()) {
+        eprintln!(
+            "muster: {} never came to a shell prompt; staying in this pane. \
+             The workspace is there, and the move finishes by hand: {}",
+            plan.new_pane,
+            handoff::by_hand(&plan)
+        );
+        return;
+    }
+
     let log = session.dir.join("handoff.log");
     match handoff::spawn(&plan, &log) {
         Ok(()) => println!(

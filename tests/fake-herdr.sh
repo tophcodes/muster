@@ -11,6 +11,9 @@
 #   FAKE_CLOSE_DELAY   seconds `pane close` takes to end it, asynchronously,
 #                      so a caller that does not wait is caught starting a
 #                      second agent while the first one still runs
+#   FAKE_BUSY_PANE     a pane that never comes to a prompt: it reports a shell
+#                      with work in front of it, which is what a freshly made
+#                      pane looks like while its shell is still starting
 
 printf '%s\n' "$*" >> "$HERDR_LOG"
 
@@ -19,7 +22,9 @@ case "$1 $2" in
 	echo '{"result":{"workspace":{"workspace_id":"w1"},"root_pane":{"pane_id":"w1:p1"}}}'
 	;;
 "pane process-info")
-	if [ -n "${FAKE_CLAUDE_PID:-}" ]; then
+	if [ -n "${FAKE_BUSY_PANE:-}" ] && [ "$4" = "$FAKE_BUSY_PANE" ]; then
+		echo '{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":1,"argv":["/bin/fish"]},{"pid":2,"argv":["/bin/sh","-c","sleep 7"]}]}}}'
+	elif [ -n "${FAKE_CLAUDE_PID:-}" ]; then
 		printf '{"result":{"process_info":{"foreground_processes":[{"pid":%s,"argv":["/nix/store/x/bin/claude","--resume","s-1"]}]}}}\n' "$FAKE_CLAUDE_PID"
 	else
 		echo '{"result":{"process_info":{"foreground_processes":[{"pid":1,"argv":["/bin/fish"]}]}}}'
