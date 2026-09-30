@@ -9,11 +9,11 @@ mod cmds;
 mod handoff;
 mod herdr;
 mod hook;
+mod ledger;
 mod names;
 mod notes;
 mod paths;
 mod session;
-mod transcript;
 
 use std::process::ExitCode;
 
@@ -44,8 +44,7 @@ enum Command {
         /// converting it with `jj git init --colocate`.
         #[arg(long)]
         no_colocate: bool,
-        /// Keep the conversation in the pane it is in. The move costs
-        /// whatever the agent has not yet written to its transcript.
+        /// Keep the conversation in the pane it is in.
         #[arg(long)]
         no_handoff: bool,
     },
@@ -70,6 +69,8 @@ enum Command {
     /// The detached half of the move into a new pane. Started by `adopt`.
     #[command(hide = true)]
     Handoff {
+        #[arg(long)]
+        after_ms: u64,
         #[arg(long)]
         old_pane: String,
         #[arg(long)]
@@ -103,6 +104,10 @@ enum HookEvent {
     /// the human's own checkouts. Every other call passes without a decision.
     #[command(name = "pretooluse")]
     PreToolUse,
+    /// Read a Stop payload on stdin and record the background work still in
+    /// flight, which a pending move waits on.
+    #[command(name = "stop")]
+    Stop,
 }
 
 fn main() -> ExitCode {
@@ -119,6 +124,7 @@ fn main() -> ExitCode {
         Command::Land { bookmark, purge } => cmds::land(bookmark, *purge),
         Command::Drop { bookmark, yes } => cmds::drop(bookmark, *yes),
         Command::Handoff {
+            after_ms,
             old_pane,
             old_pid,
             new_pane,
@@ -133,10 +139,12 @@ fn main() -> ExitCode {
                 session: session.clone(),
                 name: name.clone(),
             },
+            *after_ms,
             log,
         ),
         Command::Hook { event } => match event {
             HookEvent::PreToolUse => hook::pretooluse(),
+            HookEvent::Stop => ledger::stop_hook(),
         },
     };
     match done {

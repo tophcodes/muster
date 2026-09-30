@@ -78,35 +78,50 @@ and stops:
 
 The agent running `adopt` is the process that gets closed, so it cannot
 perform the move itself. It starts a detached copy of muster in a session of
-its own, which closes the old pane, waits for that process to leave, and only
-then resumes the conversation. Two processes writing one transcript is the
-failure this rules out, so the wait is on the operating system rather than on
-an assumption, and the handoff refuses to resume rather than start a second
-writer. What it did lands in `handoff.log` in the session directory, because
-the pane it would otherwise print to is gone.
+its own and gets its tool result back at once. The detached copy waits for the
+turn that ran `adopt` to end with no background work left, closes the old
+pane, waits for that process to leave, and only then resumes the
+conversation. Two processes writing one transcript is the failure this rules
+out, so the wait is on the operating system rather than on an assumption, and
+the handoff refuses to resume rather than start a second writer. What it did
+lands in `handoff.log` in the session directory, because the pane it would
+otherwise print to is gone.
 
 A session spanning several repositories moves into the workspace of the first
 one.
 
-### What the move costs
-
-The conversation is always mid-turn when it hands over, because running
-`muster adopt` is what it is doing. Whatever the agent has produced and not
-yet written to its transcript is lost, and the tool result for the `adopt`
-call itself never arrives. Resuming a transcript that ends in an unanswered
-tool call works, and the conversation continues. `--no-handoff` is there for
-when that trade is the wrong one.
+### Waiting for the turn to end
 
 Background agents and background shells run inside the Claude Code process,
-so closing its pane ends them. `adopt` reads the transcript for tasks that
-were launched and never reported an end, and refuses the move while any is
-left, before it creates anything. The refusal names the tasks; adopting again
-once they have finished moves as usual.
+so closing its pane ends them. Claude Code hands every Stop hook the work
+still in flight as `background_tasks`, and `muster hook stop` records the
+latest list per conversation under `$XDG_STATE_HOME/muster/stops/`:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "muster hook stop"}]}
+    ]
+  }
+}
+```
+
+The handoff closes the old pane only after a turn end recorded after `adopt`
+ran reports an empty list. A list with tasks keeps it waiting for the next
+turn end. A turn end without the field means Claude Code could not reach its
+task registry, and the handoff refuses. After an hour without an idle turn
+end, `MUSTER_IDLE_TIMEOUT_MS` to change it, the handoff gives up and names the
+command that finishes the move by hand. The conversation keeps its pane in
+every one of these cases. Without the Stop hook installed, no move ever
+happens.
 
 herdr reports a started agent only once it waits for input. A resumed
 conversation that goes straight to work times that wait out while it runs, so
 after a failed start the handoff asks herdr what runs in the new pane, and a
 `claude` there counts as resumed.
+
+`--no-handoff` keeps the conversation where it is.
 
 The transcript stays in the project directory of the checkout the
 conversation started in. Only the working directory changes.

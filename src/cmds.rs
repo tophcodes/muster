@@ -9,11 +9,11 @@ use serde::Serialize;
 use crate::backend::{self, Backend};
 use crate::handoff;
 use crate::herdr;
+use crate::ledger;
 use crate::names;
 use crate::notes;
 use crate::paths;
 use crate::session::{self, Session, Status, Workspace};
-use crate::transcript;
 
 fn is_repo(path: &Path) -> bool {
     backend::detect(path).is_some()
@@ -82,12 +82,6 @@ pub fn adopt(
     handoff: bool,
 ) -> Result<(), String> {
     names::validate_bookmark(bookmark)?;
-    // Refused before anything is created: a repository adopted now is already
-    // held on the next attempt, and a held repository gives no pane to move
-    // into.
-    if handoff {
-        refuse_while_busy()?;
-    }
     let root = paths::sessions_root();
     let dir = paths::session_dir(&root, bookmark);
 
@@ -125,44 +119,14 @@ pub fn adopt(
     Ok(())
 }
 
-/// Refuses a move that would end background work of the conversation.
-///
-/// Closing the pane ends the Claude Code process and every background agent
-/// and shell inside it. Only a conversation that is about to move is checked;
-/// one that stays in its pane loses nothing.
-fn refuse_while_busy() -> Result<(), String> {
-    let origin = handoff::Origin::from_env();
-    if origin.pane.as_deref().and_then(herdr::claude_pid).is_none() {
-        return Ok(());
-    }
-    let Some(session) = origin.session.as_deref() else {
-        return Ok(());
-    };
-    let tasks = transcript::running(session);
-    if tasks.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<String> = tasks
-        .iter()
-        .map(|task| match &task.description {
-            Some(description) => format!("{} ({description})", task.id),
-            None => task.id.clone(),
-        })
-        .collect();
-    Err(format!(
-        "background work still runs in this conversation, and moving it ends \
-         that work: {}. Adopt again once it has finished, or pass \
-         --no-handoff to stay in this pane",
-        names.join(", ")
-    ))
-}
-
 /// Moves the calling conversation into the session, when there is one to move.
 ///
 /// The caller is the process that gets closed, so this only starts the
-/// detached half and returns. Everything it reports afterwards goes to the
-/// log in the session directory, because the pane it would print to is gone.
+/// detached half and returns. The move waits for the turn that runs this to
+/// end, and everything reported afterwards goes to the log in the session
+/// directory, because the pane it would print to is gone by then.
 fn hand_over(session: &Session, landing: Option<&str>) {
+    let after_ms = ledger::now_ms();
     let origin = handoff::Origin::from_env();
     let claude = origin.pane.as_deref().and_then(herdr::claude_pid);
     let name = names::agent_slug(&session.bookmark);
@@ -186,11 +150,13 @@ fn hand_over(session: &Session, landing: Option<&str>) {
     }
 
     let log = session.dir.join("handoff.log");
-    match handoff::spawn(&plan, &log) {
+    match handoff::spawn(&plan, after_ms, &log) {
         Ok(()) => println!(
-            "moving this session into {}; this pane closes now, \
-             and the conversation resumes there",
-            plan.new_pane
+            "this session moves into {} once this turn ends with no background \
+             work left; end the turn now. The pane closes then, the \
+             conversation resumes there, and {} records the move",
+            plan.new_pane,
+            log.display()
         ),
         Err(e) => eprintln!("muster: {e}; staying in this pane"),
     }

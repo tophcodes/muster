@@ -85,6 +85,10 @@ impl Sandbox {
         self.root.join("sessions")
     }
 
+    fn state(&self) -> PathBuf {
+        self.root.join("state")
+    }
+
     fn code(&self) -> PathBuf {
         self.root.join("code")
     }
@@ -134,6 +138,7 @@ impl Sandbox {
             .env("HOME", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
             .env("MUSTER_SESSIONS_DIR", self.sessions())
+            .env("MUSTER_STATE_DIR", self.state())
             .env("MUSTER_REPO_ROOTS", self.code())
             .env("MUSTER_HERDR", &self.herdr)
             .env("HERDR_LOG", self.root.join("herdr.log"))
@@ -155,8 +160,29 @@ impl Sandbox {
         delay_secs: u32,
         extra: &[(&str, &str)],
     ) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_muster"))
-            .args(["handoff", "--old-pane", "w0:p1", "--old-pid"])
+        self.handoff_command(pid, close_kills, delay_secs, extra)
+            .output()
+            .unwrap()
+    }
+
+    /// The detached half as a command, for a test that runs it alongside.
+    fn handoff_command(
+        &self,
+        pid: u32,
+        close_kills: bool,
+        delay_secs: u32,
+        extra: &[(&str, &str)],
+    ) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_muster"));
+        command
+            .args([
+                "handoff",
+                "--after-ms",
+                "0",
+                "--old-pane",
+                "w0:p1",
+                "--old-pid",
+            ])
             .arg(pid.to_string())
             .args([
                 "--new-pane",
@@ -174,9 +200,21 @@ impl Sandbox {
             .env("FAKE_CLOSE_KILLS", if close_kills { "1" } else { "0" })
             .env("FAKE_CLOSE_DELAY", delay_secs.to_string())
             .env("MUSTER_HANDOFF_TIMEOUT_MS", "6000")
-            .envs(extra.iter().copied())
-            .output()
-            .unwrap()
+            .env("MUSTER_IDLE_TIMEOUT_MS", "6000")
+            .env("MUSTER_STATE_DIR", self.state())
+            .envs(extra.iter().copied());
+        command
+    }
+
+    /// Ends a turn of conversation `s-1` the way Claude Code does: a Stop
+    /// payload into `muster hook stop`. `tasks` is the `background_tasks`
+    /// JSON, or `None` to leave the field out.
+    fn stop(&self, tasks: Option<&str>) {
+        let payload = match tasks {
+            Some(tasks) => format!(r#"{{"session_id":"s-1","background_tasks":{tasks}}}"#),
+            None => r#"{"session_id":"s-1"}"#.to_string(),
+        };
+        self.feed(&self.root, &["hook", "stop"], &payload);
     }
 
     fn handoff_log(&self) -> String {
@@ -193,6 +231,7 @@ impl Sandbox {
             .current_dir(cwd)
             .env("HOME", self.home())
             .env("MUSTER_SESSIONS_DIR", self.sessions())
+            .env("MUSTER_STATE_DIR", self.state())
             .env("MUSTER_REPO_ROOTS", self.code())
             .env("MUSTER_HERDR", &self.herdr)
             .stdin(Stdio::piped())
@@ -705,6 +744,7 @@ fn the_handoff_closes_the_old_pane_waits_for_it_to_die_then_resumes() {
     let mut old = victim();
     let started = std::time::Instant::now();
 
+    sandbox.stop(Some("[]"));
     let out = sandbox.handoff(old.id(), true, 2, &[]);
     assert!(
         out.status.success(),
@@ -740,6 +780,7 @@ fn the_handoff_refuses_to_resume_beside_a_process_that_will_not_die() {
     let sandbox = Sandbox::new("handoff-refuse");
     let mut old = victim();
 
+    sandbox.stop(Some("[]"));
     let out = sandbox.handoff(old.id(), false, 0, &[]);
     assert!(!out.status.success(), "a second writer must not be started");
     let _ = old.kill();
@@ -794,6 +835,7 @@ fn a_move_that_cannot_finish_leaves_the_command_in_the_new_pane() {
     let sandbox = Sandbox::new("handoff-stranded");
     let mut old = victim();
 
+    sandbox.stop(Some("[]"));
     let out = sandbox.handoff(
         old.id(),
         true,
@@ -865,6 +907,7 @@ fn adopt_inside_a_claude_pane_moves_the_conversation() {
     sandbox.jj_repo("alpha");
 
     sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    sandbox.stop(Some("[]"));
 
     // The move runs detached, so the assertion waits for it rather than
     // assuming it already happened.
@@ -896,6 +939,7 @@ fn a_resume_that_goes_straight_to_work_counts_as_resumed() {
     let sandbox = Sandbox::new("handoff-busy-resume");
     let mut old = victim();
 
+    sandbox.stop(Some("[]"));
     let out = sandbox.handoff(old.id(), true, 0, &[("FAKE_START_FAILS", "timeout")]);
     assert!(
         out.status.success(),
@@ -919,6 +963,7 @@ fn a_resume_that_never_ran_still_leaves_the_command_in_the_new_pane() {
     let sandbox = Sandbox::new("handoff-dead-resume");
     let mut old = victim();
 
+    sandbox.stop(Some("[]"));
     let out = sandbox.handoff(old.id(), true, 0, &[("FAKE_START_FAILS", "dead")]);
     assert!(!out.status.success(), "the move did not finish");
     let _ = old.wait();
@@ -930,54 +975,80 @@ fn a_resume_that_never_ran_still_leaves_the_command_in_the_new_pane() {
     );
 }
 
-/// Writes the transcript of conversation `s-1` where muster looks for it.
-fn transcript(sandbox: &Sandbox, lines: &[&str]) {
-    let dir = sandbox.home().join(".claude/projects/-work");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("s-1.jsonl"), lines.join("\n")).unwrap();
-}
-
-const RUNNING_AGENT: &str = r#"{"type":"user","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a1","description":"review the diff"}}"#;
-
 #[test]
-fn adopt_refuses_to_move_a_conversation_with_background_work() {
-    let mut sandbox = Sandbox::new("handoff-background");
+fn the_handoff_waits_for_background_work_to_end_before_closing() {
+    let sandbox = Sandbox::new("handoff-waits");
     let mut old = victim();
-    sandbox.as_claude_pane(old.id());
-    sandbox.jj_repo("alpha");
-    transcript(&sandbox, &[RUNNING_AGENT]);
+    sandbox.stop(Some(
+        r#"[{"id":"a1","type":"subagent","status":"running","description":"review"}]"#,
+    ));
 
-    let err = sandbox.fails(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
-    assert!(err.contains("a1 (review the diff)"), "{err}");
-    assert!(err.contains("--no-handoff"), "{err}");
+    let mut handoff = sandbox
+        .handoff_command(old.id(), true, 0, &[])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    assert!(
+        !sandbox.herdr_log().contains("pane close"),
+        "closing now would end the running agent:\n{}",
+        sandbox.herdr_log()
+    );
+
+    sandbox.stop(Some("[]"));
+    assert!(
+        handoff.wait().unwrap().success(),
+        "{}",
+        sandbox.handoff_log()
+    );
+    let _ = old.wait();
 
     let log = sandbox.herdr_log();
-    assert!(
-        !log.contains("workspace create") && !log.contains("pane close"),
-        "nothing is made before the refusal, so a later adopt still moves:\n{log}"
-    );
-    assert!(!sandbox.sessions().join("feat-x").exists());
-
-    let _ = old.kill();
-    let _ = old.wait();
+    assert!(log.contains("pane close w0:p1"), "{log}");
+    assert!(log.contains("agent start feat-x"), "{log}");
 }
 
 #[test]
-fn adopt_moves_once_the_background_work_has_ended() {
-    let mut sandbox = Sandbox::new("handoff-background-done");
+fn a_turn_end_without_a_task_list_keeps_the_pane() {
+    let sandbox = Sandbox::new("handoff-no-list");
+    let mut old = victim();
+    sandbox.stop(None);
+
+    let out = sandbox.handoff(old.id(), true, 0, &[]);
+    assert!(!out.status.success(), "unseen work must not be ended");
+    let _ = old.kill();
+    let _ = old.wait();
+
+    assert!(!sandbox.herdr_log().contains("pane close"));
+    let own = sandbox.handoff_log();
+    assert!(own.contains("without a background task list"), "{own}");
+    assert!(own.contains("herdr agent start feat-x"), "{own}");
+}
+
+#[test]
+fn a_turn_end_from_before_adopt_does_not_start_the_move() {
+    let mut sandbox = Sandbox::new("handoff-stale-stop");
     let mut old = victim();
     sandbox.as_claude_pane(old.id());
+    sandbox
+        .agent_env
+        .push(("MUSTER_IDLE_TIMEOUT_MS".into(), "800".into()));
     sandbox.jj_repo("alpha");
-    transcript(
-        &sandbox,
-        &[
-            RUNNING_AGENT,
-            r#"{"type":"user","message":{"content":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>"}}"#,
-        ],
-    );
+    sandbox.stop(Some("[]"));
 
-    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
-    assert!(sandbox.herdr_log().contains("workspace create"));
+    let out = sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    assert!(out.contains("once this turn ends"), "{out}");
+
+    let log_path = sandbox.sessions().join("feat-x/handoff.log");
+    let mut own = String::new();
+    for _ in 0..50 {
+        own = fs::read_to_string(&log_path).unwrap_or_default();
+        if own.contains("stays in") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(own.contains("never reported its end"), "{own}");
+    assert!(!sandbox.herdr_log().contains("pane close"));
 
     let _ = old.kill();
     let _ = old.wait();

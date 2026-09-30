@@ -16,12 +16,28 @@
 //! The agent that runs `muster adopt` is the process being closed, so it
 //! cannot do this itself. It spawns a detached copy of muster in a session of
 //! its own, which survives the pane it was started from.
+//!
+//! Closing the pane also ends every background agent and shell of the
+//! conversation, so the detached half closes nothing until the turn that ran
+//! `adopt` has ended and a turn end reports no background work left. The
+//! turn ends come from the ledger `muster hook stop` writes.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::herdr;
+use crate::ledger;
+
+/// How long the handoff waits for the conversation to end a turn with no
+/// background work left. `MUSTER_IDLE_TIMEOUT_MS` overrides it.
+fn idle_timeout() -> Duration {
+    let ms = std::env::var("MUSTER_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60 * 60 * 1000);
+    Duration::from_millis(ms)
+}
 
 /// How long the handoff waits for the old agent to die before refusing to
 /// start a second one. `MUSTER_HANDOFF_TIMEOUT_MS` overrides it.
@@ -86,11 +102,13 @@ pub fn plan(
 
 /// Starts the detached half and returns at once. The caller is about to be
 /// closed, so nothing here may outlive it in the caller's own process.
-pub fn spawn(plan: &Handoff, log: &Path) -> Result<(), String> {
+pub fn spawn(plan: &Handoff, after_ms: u64, log: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find muster itself: {e}"))?;
     let mut command = Command::new(exe);
     command
         .arg("handoff")
+        .arg("--after-ms")
+        .arg(after_ms.to_string())
         .arg("--old-pane")
         .arg(&plan.old_pane)
         .arg("--old-pid")
@@ -213,12 +231,61 @@ fn note(log: &Path, line: &str) {
     }
 }
 
+/// Blocks until the conversation ends a turn after `after_ms` with no
+/// background work in flight.
+///
+/// A turn end without a task list is a refusal: Claude Code could not reach
+/// its task registry, so work may be running that nothing reports.
+fn await_idle(session: &str, after_ms: u64, limit: Duration) -> Result<(), String> {
+    let start = Instant::now();
+    let mut running = None;
+    loop {
+        if let Some(stop) = ledger::read(session).filter(|stop| stop.at_ms >= after_ms) {
+            match stop.background_tasks {
+                None => {
+                    return Err("the turn ended without a background task list, so the \
+                         work that closing the pane would end cannot be seen"
+                        .to_string());
+                }
+                Some(tasks) if tasks.is_empty() => return Ok(()),
+                Some(tasks) => {
+                    let names: Vec<String> = tasks.iter().map(ledger::describe).collect();
+                    running = Some(names.join(", "));
+                }
+            }
+        }
+        if start.elapsed() >= limit {
+            return Err(match running {
+                Some(names) => format!("background work still runs: {names}"),
+                None => "the turn that ran adopt never reported its end; \
+                         `muster hook stop` has to run as a Stop hook"
+                    .to_string(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// `muster handoff`, the detached half.
 ///
-/// Closes the pane the conversation came from, waits for that process to
-/// leave, and resumes the conversation in the new one. A refusal here leaves
-/// the session on disk and names the command that finishes the move by hand.
-pub fn run(plan: &Handoff, log: &Path) -> Result<(), String> {
+/// Waits for the conversation to end its turn with no background work left,
+/// closes the pane it came from, waits for that process to leave, and resumes
+/// the conversation in the new one. A refusal here leaves the session on disk
+/// and names the command that finishes the move by hand.
+pub fn run(plan: &Handoff, after_ms: u64, log: &Path) -> Result<(), String> {
+    note(log, &format!("waiting for {} to go idle", plan.session));
+    if let Err(e) = await_idle(&plan.session, after_ms, idle_timeout()) {
+        // Nothing is closed yet, so the conversation keeps its pane.
+        let message = format!(
+            "{e}; the conversation stays in {}. To move it anyway, close that \
+             pane and run: {}",
+            plan.old_pane,
+            by_hand(plan)
+        );
+        note(log, &message);
+        return Err(message);
+    }
+
     note(log, &format!("closing {}", plan.old_pane));
     herdr::pane_close(&plan.old_pane);
 
@@ -245,8 +312,8 @@ pub fn run(plan: &Handoff, log: &Path) -> Result<(), String> {
     };
 
     // herdr reports success only once the agent waits for input. A resumed
-    // conversation that goes straight to work, on the notices of background
-    // tasks the close cut off for one, is running and times that wait out.
+    // conversation that goes straight to work is running and times that wait
+    // out.
     // The pane decides, so nothing is typed into a conversation that runs.
     let started = match started {
         Err(e) if herdr::claude_pid(&plan.new_pane).is_some() => {

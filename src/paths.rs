@@ -19,6 +19,19 @@ pub fn sessions_root() -> PathBuf {
     }
 }
 
+/// Where muster keeps state that belongs to no single session.
+///
+/// `MUSTER_STATE_DIR` overrides it; otherwise it follows `XDG_STATE_HOME`.
+pub fn state_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("MUSTER_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    match env::var_os("XDG_STATE_HOME") {
+        Some(dir) => PathBuf::from(dir).join("muster"),
+        None => home().join(".local/state/muster"),
+    }
+}
+
 /// The directories a bare repository name is looked up in, most specific
 /// first. `MUSTER_REPO_ROOTS` replaces the list, colon separated.
 ///
