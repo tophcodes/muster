@@ -97,6 +97,17 @@ call itself never arrives. Resuming a transcript that ends in an unanswered
 tool call works, and the conversation continues. `--no-handoff` is there for
 when that trade is the wrong one.
 
+Background agents and background shells run inside the Claude Code process,
+so closing its pane ends them. `adopt` reads the transcript for tasks that
+were launched and never reported an end, and refuses the move while any is
+left, before it creates anything. The refusal names the tasks; adopting again
+once they have finished moves as usual.
+
+herdr reports a started agent only once it waits for input. A resumed
+conversation that goes straight to work times that wait out while it runs, so
+after a failed start the handoff asks herdr what runs in the new pane, and a
+`claude` there counts as resumed.
+
 The transcript stays in the project directory of the checkout the
 conversation started in. Only the working directory changes.
 

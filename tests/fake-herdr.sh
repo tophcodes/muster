@@ -14,6 +14,12 @@
 #   FAKE_BUSY_PANE     a pane that never comes to a prompt: it reports a shell
 #                      with work in front of it, which is what a freshly made
 #                      pane looks like while its shell is still starting
+#   FAKE_START_FAILS   how `agent start` fails: `timeout` leaves the agent
+#                      running in the pane, as herdr does when the agent never
+#                      comes to wait for input; `dead` leaves nothing running
+#
+# FAKE_CLAUDE_PID stands for the caller's pane, w0:p1. Any other pane holds a
+# claude only once `agent start` put one there.
 
 printf '%s\n' "$*" >> "$HERDR_LOG"
 
@@ -24,8 +30,10 @@ case "$1 $2" in
 "pane process-info")
 	if [ -n "${FAKE_BUSY_PANE:-}" ] && [ "$4" = "$FAKE_BUSY_PANE" ]; then
 		echo '{"result":{"process_info":{"shell_pid":1,"foreground_processes":[{"pid":1,"argv":["/bin/fish"]},{"pid":2,"argv":["/bin/sh","-c","sleep 7"]}]}}}'
-	elif [ -n "${FAKE_CLAUDE_PID:-}" ]; then
+	elif [ "$4" = w0:p1 ] && [ -n "${FAKE_CLAUDE_PID:-}" ]; then
 		printf '{"result":{"process_info":{"foreground_processes":[{"pid":%s,"argv":["/nix/store/x/bin/claude","--resume","s-1"]}]}}}\n' "$FAKE_CLAUDE_PID"
+	elif [ -e "$HERDR_LOG.started-$4" ]; then
+		echo '{"result":{"process_info":{"foreground_processes":[{"pid":4242,"argv":["/nix/store/x/bin/claude","--resume","s-1"]}]}}}'
 	else
 		echo '{"result":{"process_info":{"foreground_processes":[{"pid":1,"argv":["/bin/fish"]}]}}}'
 	fi
@@ -42,6 +50,14 @@ case "$1 $2" in
 	echo '{"result":{"type":"ok"}}'
 	;;
 "agent start")
+	pane=$7
+	if [ "${FAKE_START_FAILS:-}" != dead ]; then
+		: > "$HERDR_LOG.started-$pane"
+	fi
+	if [ -n "${FAKE_START_FAILS:-}" ]; then
+		echo '{"error":{"code":"timeout","message":"timed out waiting for agent startup"}}' >&2
+		exit 1
+	fi
 	echo '{"result":{"agent":{"agent":"claude"}}}'
 	;;
 *)

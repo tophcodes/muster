@@ -13,6 +13,7 @@ mod names;
 mod notes;
 mod paths;
 mod session;
+mod transcript;
 
 use std::process::ExitCode;
 

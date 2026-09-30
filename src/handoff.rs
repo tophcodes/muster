@@ -244,6 +244,21 @@ pub fn run(plan: &Handoff, log: &Path) -> Result<(), String> {
         Err(format!("{} never came to a shell prompt", plan.new_pane))
     };
 
+    // herdr reports success only once the agent waits for input. A resumed
+    // conversation that goes straight to work, on the notices of background
+    // tasks the close cut off for one, is running and times that wait out.
+    // The pane decides, so nothing is typed into a conversation that runs.
+    let started = match started {
+        Err(e) if herdr::claude_pid(&plan.new_pane).is_some() => {
+            note(
+                log,
+                &format!("{e}; claude runs in {} anyway", plan.new_pane),
+            );
+            Ok(())
+        }
+        other => other,
+    };
+
     match started {
         Ok(()) => {
             note(

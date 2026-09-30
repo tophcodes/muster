@@ -13,6 +13,7 @@ use crate::names;
 use crate::notes;
 use crate::paths;
 use crate::session::{self, Session, Status, Workspace};
+use crate::transcript;
 
 fn is_repo(path: &Path) -> bool {
     backend::detect(path).is_some()
@@ -81,6 +82,12 @@ pub fn adopt(
     handoff: bool,
 ) -> Result<(), String> {
     names::validate_bookmark(bookmark)?;
+    // Refused before anything is created: a repository adopted now is already
+    // held on the next attempt, and a held repository gives no pane to move
+    // into.
+    if handoff {
+        refuse_while_busy()?;
+    }
     let root = paths::sessions_root();
     let dir = paths::session_dir(&root, bookmark);
 
@@ -116,6 +123,38 @@ pub fn adopt(
         hand_over(&session, landing.as_deref());
     }
     Ok(())
+}
+
+/// Refuses a move that would end background work of the conversation.
+///
+/// Closing the pane ends the Claude Code process and every background agent
+/// and shell inside it. Only a conversation that is about to move is checked;
+/// one that stays in its pane loses nothing.
+fn refuse_while_busy() -> Result<(), String> {
+    let origin = handoff::Origin::from_env();
+    if origin.pane.as_deref().and_then(herdr::claude_pid).is_none() {
+        return Ok(());
+    }
+    let Some(session) = origin.session.as_deref() else {
+        return Ok(());
+    };
+    let tasks = transcript::running(session);
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = tasks
+        .iter()
+        .map(|task| match &task.description {
+            Some(description) => format!("{} ({description})", task.id),
+            None => task.id.clone(),
+        })
+        .collect();
+    Err(format!(
+        "background work still runs in this conversation, and moving it ends \
+         that work: {}. Adopt again once it has finished, or pass \
+         --no-handoff to stay in this pane",
+        names.join(", ")
+    ))
 }
 
 /// Moves the calling conversation into the session, when there is one to move.

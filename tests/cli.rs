@@ -887,3 +887,98 @@ fn adopt_inside_a_claude_pane_moves_the_conversation() {
     );
     assert!(log.contains("-- --resume s-1"), "{log}");
 }
+
+#[test]
+fn a_resume_that_goes_straight_to_work_counts_as_resumed() {
+    // herdr waits for the agent to take input, and a conversation that opens
+    // on the notices of cut-off tasks is busy instead, so herdr times out
+    // while claude runs in the pane.
+    let sandbox = Sandbox::new("handoff-busy-resume");
+    let mut old = victim();
+
+    let out = sandbox.handoff(old.id(), true, 0, &[("FAKE_START_FAILS", "timeout")]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = old.wait();
+
+    let log = sandbox.herdr_log();
+    assert!(
+        !log.contains("pane send-text"),
+        "nothing is typed into a conversation that runs:\n{log}"
+    );
+    let own = sandbox.handoff_log();
+    assert!(own.contains("claude runs in w1:p1 anyway"), "{own}");
+    assert!(own.contains("resumed s-1"), "{own}");
+}
+
+#[test]
+fn a_resume_that_never_ran_still_leaves_the_command_in_the_new_pane() {
+    let sandbox = Sandbox::new("handoff-dead-resume");
+    let mut old = victim();
+
+    let out = sandbox.handoff(old.id(), true, 0, &[("FAKE_START_FAILS", "dead")]);
+    assert!(!out.status.success(), "the move did not finish");
+    let _ = old.wait();
+
+    let log = sandbox.herdr_log();
+    assert!(
+        log.contains("pane send-text w1:p1 herdr agent start feat-x"),
+        "{log}"
+    );
+}
+
+/// Writes the transcript of conversation `s-1` where muster looks for it.
+fn transcript(sandbox: &Sandbox, lines: &[&str]) {
+    let dir = sandbox.home().join(".claude/projects/-work");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("s-1.jsonl"), lines.join("\n")).unwrap();
+}
+
+const RUNNING_AGENT: &str = r#"{"type":"user","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a1","description":"review the diff"}}"#;
+
+#[test]
+fn adopt_refuses_to_move_a_conversation_with_background_work() {
+    let mut sandbox = Sandbox::new("handoff-background");
+    let mut old = victim();
+    sandbox.as_claude_pane(old.id());
+    sandbox.jj_repo("alpha");
+    transcript(&sandbox, &[RUNNING_AGENT]);
+
+    let err = sandbox.fails(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    assert!(err.contains("a1 (review the diff)"), "{err}");
+    assert!(err.contains("--no-handoff"), "{err}");
+
+    let log = sandbox.herdr_log();
+    assert!(
+        !log.contains("workspace create") && !log.contains("pane close"),
+        "nothing is made before the refusal, so a later adopt still moves:\n{log}"
+    );
+    assert!(!sandbox.sessions().join("feat-x").exists());
+
+    let _ = old.kill();
+    let _ = old.wait();
+}
+
+#[test]
+fn adopt_moves_once_the_background_work_has_ended() {
+    let mut sandbox = Sandbox::new("handoff-background-done");
+    let mut old = victim();
+    sandbox.as_claude_pane(old.id());
+    sandbox.jj_repo("alpha");
+    transcript(
+        &sandbox,
+        &[
+            RUNNING_AGENT,
+            r#"{"type":"user","message":{"content":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>"}}"#,
+        ],
+    );
+
+    sandbox.ok(&sandbox.code(), &["adopt", "feat-x", "alpha"]);
+    assert!(sandbox.herdr_log().contains("workspace create"));
+
+    let _ = old.kill();
+    let _ = old.wait();
+}
