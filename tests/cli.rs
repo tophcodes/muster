@@ -1053,3 +1053,31 @@ fn a_turn_end_from_before_adopt_does_not_start_the_move() {
     let _ = old.kill();
     let _ = old.wait();
 }
+
+#[test]
+fn a_repository_in_a_place_gets_its_session_there_and_every_verb_finds_it() {
+    let mut sandbox = Sandbox::new("places");
+    let place = sandbox.code().join("work");
+    let place_sessions = place.join("sessions");
+    fs::create_dir_all(&place).unwrap();
+    let alpha = sandbox.jj_repo("work/alpha");
+    sandbox.jj_repo("beta");
+    sandbox.agent_env.push((
+        "MUSTER_SESSION_PLACES".into(),
+        format!("{}={}", place.display(), place_sessions.display()),
+    ));
+
+    sandbox.ok(&alpha, &["adopt", "feat-x"]);
+    let session = place_sessions.join("feat-x");
+    assert!(session.join(".muster.json").exists());
+    assert!(!sandbox.sessions().join("feat-x").exists());
+
+    sandbox.ok(&session.join("alpha-feat-x"), &["add", "beta"]);
+    assert!(session.join("beta-feat-x").is_dir());
+
+    let listing = sandbox.ok(&sandbox.code(), &["ls"]);
+    assert!(listing.contains("feat-x"), "{listing}");
+
+    sandbox.ok(&sandbox.code(), &["land", "feat-x", "--purge"]);
+    assert!(!session.exists());
+}

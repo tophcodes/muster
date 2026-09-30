@@ -19,6 +19,52 @@ pub fn sessions_root() -> PathBuf {
     }
 }
 
+/// Repository trees whose sessions live in a directory of their own, as
+/// `(repositories, sessions)` pairs.
+///
+/// `MUSTER_SESSION_PLACES` holds them colon separated, each written
+/// `<repositories>=<sessions>`. An entry without `=` is skipped.
+pub fn session_places() -> Vec<(PathBuf, PathBuf)> {
+    let Some(raw) = env::var_os("MUSTER_SESSION_PLACES") else {
+        return Vec::new();
+    };
+    env::split_paths(&raw)
+        .filter_map(|entry| {
+            let entry = entry.to_string_lossy().into_owned();
+            let (repos, sessions) = entry.split_once('=')?;
+            Some((PathBuf::from(repos), PathBuf::from(sessions)))
+        })
+        .collect()
+}
+
+/// The sessions root a repository's sessions go to: the one of the place
+/// holding the repository, the most specific place when several do, and the
+/// default sessions root otherwise.
+pub fn sessions_root_for(repo: &Path) -> PathBuf {
+    place_for(repo, &session_places()).unwrap_or_else(sessions_root)
+}
+
+/// The sessions directory of the most specific place holding `repo`.
+pub fn place_for(repo: &Path, places: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    places
+        .iter()
+        .filter(|(repos, _)| is_under(repo, repos))
+        .max_by_key(|(repos, _)| repos.components().count())
+        .map(|(_, sessions)| sessions.clone())
+}
+
+/// Every directory that holds sessions: the default sessions root first,
+/// then the one of each place.
+pub fn all_sessions_roots() -> Vec<PathBuf> {
+    let mut roots = vec![sessions_root()];
+    for (_, sessions) in session_places() {
+        if !roots.contains(&sessions) {
+            roots.push(sessions);
+        }
+    }
+    roots
+}
+
 /// Where muster keeps state that belongs to no single session.
 ///
 /// `MUSTER_STATE_DIR` overrides it; otherwise it follows `XDG_STATE_HOME`.
@@ -174,6 +220,33 @@ mod tests {
         let root = PathBuf::from("/home/toph/sessions");
         assert_eq!(session_of(Path::new("/home/toph/code/erker"), &root), None);
         assert_eq!(session_of(&root, &root), None);
+    }
+
+    #[test]
+    fn a_repository_in_a_place_gets_that_place_s_sessions() {
+        let places = vec![
+            (
+                PathBuf::from("/home/toph/code"),
+                PathBuf::from("/home/toph/code-sessions"),
+            ),
+            (
+                PathBuf::from("/home/toph/code/hausgold"),
+                PathBuf::from("/home/toph/code/hausgold/sessions"),
+            ),
+        ];
+        assert_eq!(
+            place_for(
+                Path::new("/home/toph/code/hausgold/workspaces/main/projects/crm"),
+                &places
+            ),
+            Some(PathBuf::from("/home/toph/code/hausgold/sessions")),
+            "the most specific place wins"
+        );
+        assert_eq!(
+            place_for(Path::new("/home/toph/code/erker"), &places),
+            Some(PathBuf::from("/home/toph/code-sessions"))
+        );
+        assert_eq!(place_for(Path::new("/home/toph/infra"), &places), None);
     }
 
     #[test]

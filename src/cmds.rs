@@ -82,8 +82,13 @@ pub fn adopt(
     handoff: bool,
 ) -> Result<(), String> {
     names::validate_bookmark(bookmark)?;
-    let root = paths::sessions_root();
-    let dir = paths::session_dir(&root, bookmark);
+    let repos = wanted_repos(repos)?;
+    // An existing session keeps its directory. A new one goes where the
+    // sessions of its first repository go.
+    let dir = match find_session_dir(bookmark) {
+        Some(dir) => dir,
+        None => paths::session_dir(&paths::sessions_root_for(&repos[0]), bookmark),
+    };
 
     let mut session = if Session::manifest_path(&dir).exists() {
         let existing = Session::load(&dir)?;
@@ -98,7 +103,6 @@ pub fn adopt(
         Session::new(bookmark, dir.clone())
     };
 
-    let repos = wanted_repos(repos)?;
     // A session can span several repositories, and a conversation can only be
     // in one pane; it moves into the first workspace of the session.
     let mut landing = None;
@@ -164,15 +168,19 @@ fn hand_over(session: &Session, landing: Option<&str>) {
 
 /// `muster add <repo>...`
 pub fn add(repos: &[String], colocate: bool) -> Result<(), String> {
-    let root = paths::sessions_root();
+    let roots = paths::all_sessions_roots();
     let here = canonical(&cwd()?);
-    let bookmark = paths::session_of(&here, &root).ok_or_else(|| {
-        format!(
-            "not inside a session; {} holds them, or name a bookmark with `muster adopt`",
-            root.display()
-        )
-    })?;
-    let mut session = Session::load(&paths::session_dir(&root, &bookmark))?;
+    let found = roots.iter().find_map(|root| {
+        paths::session_of(&here, &canonical(root)).map(|bookmark| (root, bookmark))
+    });
+    let Some((root, bookmark)) = found else {
+        let listed: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+        return Err(format!(
+            "not inside a session; {} hold them, or name a bookmark with `muster adopt`",
+            listed.join(", ")
+        ));
+    };
+    let mut session = Session::load(&paths::session_dir(root, &bookmark))?;
     if session.status == Status::Landed {
         return Err(format!("session {bookmark} was landed"));
     }
@@ -247,9 +255,10 @@ struct SessionView<'a> {
 
 /// `muster ls [--json]`
 pub fn ls(json: bool) -> Result<(), String> {
-    let root = paths::sessions_root();
-    let sessions: Vec<Session> = session::all(&root)
-        .into_iter()
+    let roots = paths::all_sessions_roots();
+    let sessions: Vec<Session> = roots
+        .iter()
+        .flat_map(|root| session::all(root))
         .filter(|s| s.status == Status::Active)
         .collect();
 
@@ -282,7 +291,8 @@ pub fn ls(json: bool) -> Result<(), String> {
     }
 
     if views.is_empty() {
-        println!("no sessions in {}", root.display());
+        let listed: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+        println!("no sessions in {}", listed.join(", "));
         return Ok(());
     }
     for view in &views {
@@ -302,11 +312,16 @@ pub fn ls(json: bool) -> Result<(), String> {
 
 fn load_session(bookmark: &str) -> Result<Session, String> {
     names::validate_bookmark(bookmark)?;
-    let dir = paths::session_dir(&paths::sessions_root(), bookmark);
-    if !Session::manifest_path(&dir).exists() {
-        return Err(format!("no session {bookmark}"));
-    }
+    let dir = find_session_dir(bookmark).ok_or_else(|| format!("no session {bookmark}"))?;
     Session::load(&dir)
+}
+
+/// The directory of an existing session, looked up in every sessions root.
+fn find_session_dir(bookmark: &str) -> Option<PathBuf> {
+    paths::all_sessions_roots()
+        .iter()
+        .map(|root| paths::session_dir(root, bookmark))
+        .find(|dir| Session::manifest_path(dir).exists())
 }
 
 /// Closes the pane the workspace was registered as, best effort.

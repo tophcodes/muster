@@ -60,11 +60,13 @@ pub fn parse(raw: &str) -> Call {
     }
 }
 
-/// The checkouts the gate reserves for the human, and the directory sessions
-/// are allowed to write in.
+/// The checkouts the gate reserves for the human, and the directories sessions
+/// are allowed to write in: the default sessions root and the one of every
+/// place, as `(repositories, sessions)` pairs.
 pub struct Gate {
     pub roots: Vec<PathBuf>,
     pub sessions: PathBuf,
+    pub places: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Gate {
@@ -75,6 +77,10 @@ impl Gate {
                 .map(|r| paths::resolve(r))
                 .collect(),
             sessions: paths::resolve(&paths::sessions_root()),
+            places: paths::session_places()
+                .iter()
+                .map(|(repos, sessions)| (paths::resolve(repos), paths::resolve(sessions)))
+                .collect(),
         }
     }
 
@@ -92,14 +98,19 @@ impl Gate {
         };
         let target = paths::resolve(&absolute);
 
-        if paths::is_under(&target, &self.sessions) {
+        let in_a_session = std::iter::once(&self.sessions)
+            .chain(self.places.iter().map(|(_, sessions)| sessions))
+            .any(|sessions| paths::is_under(&target, sessions));
+        if in_a_session {
             return Decision::Silent;
         }
         let Some(root) = self.roots.iter().find(|r| paths::is_under(&target, r)) else {
             return Decision::Silent;
         };
         let repo = paths::enclosing_repo(&target, &|p: &Path| backend::detect(p).is_some());
-        Decision::Deny(reason(&target, root, &self.sessions, repo.as_deref()))
+        let sessions = paths::place_for(repo.as_deref().unwrap_or(&target), &self.places)
+            .unwrap_or_else(|| self.sessions.clone());
+        Decision::Deny(reason(&target, root, &sessions, repo.as_deref()))
     }
 }
 
@@ -176,6 +187,10 @@ mod tests {
         Gate {
             roots: vec![PathBuf::from("/home/toph/code")],
             sessions: PathBuf::from("/home/toph/sessions"),
+            places: vec![(
+                PathBuf::from("/home/toph/code/hausgold"),
+                PathBuf::from("/home/toph/code/hausgold/sessions"),
+            )],
         }
     }
 
@@ -222,6 +237,24 @@ mod tests {
     #[test]
     fn a_payload_that_is_not_json_decides_nothing() {
         assert_eq!(parse("not json").target, None);
+    }
+
+    #[test]
+    fn a_write_inside_a_place_s_sessions_passes() {
+        let call = write_to(
+            "/home/toph/code/hausgold/sessions/feat/crm-feat/app/a.rb",
+            None,
+        );
+        assert_eq!(gate().decide(&call), Decision::Silent);
+    }
+
+    #[test]
+    fn a_denial_in_a_place_points_at_that_place_s_sessions() {
+        let call = write_to("/home/toph/code/hausgold/workspaces/main/a.rb", None);
+        let Decision::Deny(why) = gate().decide(&call) else {
+            panic!("a write into the checkout is denied");
+        };
+        assert!(why.contains("/home/toph/code/hausgold/sessions"), "{why}");
     }
 
     #[test]
