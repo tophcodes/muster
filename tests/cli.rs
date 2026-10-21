@@ -147,6 +147,8 @@ impl Sandbox {
             // adopt would try to move this very session.
             .env_remove("HERDR_PANE_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            // The places of the machine running the suite are not the sandbox's.
+            .env_remove("MUSTER_SESSION_PLACES")
             .envs(self.agent_env.iter().cloned())
             .output()
             .unwrap()
@@ -1072,12 +1074,66 @@ fn a_repository_in_a_place_gets_its_session_there_and_every_verb_finds_it() {
     assert!(session.join(".muster.json").exists());
     assert!(!sandbox.sessions().join("feat-x").exists());
 
-    sandbox.ok(&session.join("alpha-feat-x"), &["add", "beta"]);
-    assert!(session.join("beta-feat-x").is_dir());
+    let gamma = sandbox.jj_repo("work/gamma");
+    sandbox.ok(
+        &session.join("alpha-feat-x"),
+        &["add", gamma.to_str().unwrap()],
+    );
+    assert!(session.join("gamma-feat-x").is_dir());
 
     let listing = sandbox.ok(&sandbox.code(), &["ls"]);
     assert!(listing.contains("feat-x"), "{listing}");
 
     sandbox.ok(&sandbox.code(), &["land", "feat-x", "--purge"]);
     assert!(!session.exists());
+}
+
+/// Sandbox with one place `code/work` and a repository inside and outside it.
+fn sandbox_with_place(label: &str) -> (Sandbox, PathBuf, PathBuf, PathBuf) {
+    let mut sandbox = Sandbox::new(label);
+    let place = sandbox.code().join("work");
+    let place_sessions = place.join("sessions");
+    fs::create_dir_all(&place).unwrap();
+    let inside = sandbox.jj_repo("work/alpha");
+    let outside = sandbox.jj_repo("beta");
+    sandbox.agent_env.push((
+        "MUSTER_SESSION_PLACES".into(),
+        format!("{}={}", place.display(), place_sessions.display()),
+    ));
+    (sandbox, place_sessions, inside, outside)
+}
+
+#[test]
+fn add_refuses_a_repository_of_another_place() {
+    let (sandbox, place_sessions, inside, outside) = sandbox_with_place("mix-into-place");
+    sandbox.ok(&inside, &["adopt", "feat-x"]);
+    let session = place_sessions.join("feat-x");
+
+    let err = sandbox.fails(&session.join("alpha-feat-x"), &["add", "beta"]);
+    assert!(err.contains("separate session"), "{err}");
+    assert!(err.contains(&outside.display().to_string()), "{err}");
+    assert!(!session.join("beta-feat-x").exists());
+}
+
+#[test]
+fn add_refuses_a_place_repository_in_a_default_session() {
+    let (sandbox, _, inside, outside) = sandbox_with_place("mix-into-default");
+    sandbox.ok(&outside, &["adopt", "feat-y"]);
+    let session = sandbox.sessions().join("feat-y");
+
+    let err = sandbox.fails(
+        &session.join("beta-feat-y"),
+        &["add", inside.to_str().unwrap()],
+    );
+    assert!(err.contains("separate session"), "{err}");
+    assert!(!session.join("alpha-feat-y").exists());
+}
+
+#[test]
+fn adopt_refuses_repositories_of_different_places_before_creating_anything() {
+    let (sandbox, place_sessions, _, _) = sandbox_with_place("mix-adopt");
+    let err = sandbox.fails(&sandbox.code(), &["adopt", "feat-z", "work/alpha", "beta"]);
+    assert!(err.contains("separate session"), "{err}");
+    assert!(!place_sessions.join("feat-z").exists());
+    assert!(!sandbox.sessions().join("feat-z").exists());
 }

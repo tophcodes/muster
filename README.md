@@ -33,12 +33,14 @@ A tree of repositories can keep its sessions in a directory of its own.
 MUSTER_SESSION_PLACES=$HOME/code/hausgold=$HOME/code/hausgold/sessions
 ```
 
-A new session goes to the place holding its first repository, the most
-specific one when places nest, and to `~/sessions` otherwise. Every verb
-looks a session up in all of these directories, and the write gate lets
-sessions write in each of them. The variable has to reach Claude Code, its
-hooks and the shell alike, or a session made in one is invisible to the
-other.
+A new session goes to the place holding its repositories, the most specific
+one when places nest, and to `~/sessions` otherwise. A session holds the
+repositories of one place only: `adopt` and `add` refuse a repository whose
+sessions belong elsewhere and name the command that starts a separate
+session for it. Every verb looks a session up in all of these
+directories, and the write gate lets sessions write in each of them. The
+variable has to reach Claude Code, its hooks and the shell alike, or a session
+made in one is invisible to the other.
 
 ## Verbs
 

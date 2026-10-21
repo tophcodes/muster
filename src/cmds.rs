@@ -41,6 +41,27 @@ fn wanted_repos(args: &[String]) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
+/// A session holds the repositories of one place only: each repository's
+/// sessions root has to be the one the session directory sits in. Work that
+/// spans places gets one session per place.
+fn same_place(dir: &Path, repos: &[PathBuf]) -> Result<(), String> {
+    let root = dir.parent().unwrap_or(dir);
+    for repo in repos {
+        let wanted = paths::sessions_root_for(repo);
+        if canonical(&wanted) != canonical(root) {
+            return Err(format!(
+                "{} keeps its sessions in {}, and this session lives in {}; \
+                 start a separate session for it: cd {} && muster adopt <bookmark>",
+                repo.display(),
+                wanted.display(),
+                root.display(),
+                repo.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Adopts one repository and reports the herdr pane its workspace got, which
 /// is where a conversation would be resumed.
 fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<Option<String>, String> {
@@ -89,6 +110,7 @@ pub fn adopt(
         Some(dir) => dir,
         None => paths::session_dir(&paths::sessions_root_for(&repos[0]), bookmark),
     };
+    same_place(&dir, &repos)?;
 
     let mut session = if Session::manifest_path(&dir).exists() {
         let existing = Session::load(&dir)?;
@@ -185,7 +207,9 @@ pub fn add(repos: &[String], colocate: bool) -> Result<(), String> {
         return Err(format!("session {bookmark} was landed"));
     }
 
-    for repo in &wanted_repos(repos)? {
+    let repos = wanted_repos(repos)?;
+    same_place(&session.dir, &repos)?;
+    for repo in &repos {
         if session.holds(repo) {
             println!("{} is already in {bookmark}", repo.display());
             continue;
