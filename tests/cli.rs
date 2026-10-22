@@ -186,14 +186,9 @@ impl Sandbox {
                 "--old-pid",
             ])
             .arg(pid.to_string())
-            .args([
-                "--new-pane",
-                "w1:p1",
-                "--session",
-                "s-1",
-                "--name",
-                "feat-x",
-            ])
+            .args(["--new-pane", "w1:p1", "--new-workspace", "w1", "--dir"])
+            .arg(self.sessions().join("feat-x/alpha-feat-x"))
+            .args(["--session", "s-1", "--name", "feat-x"])
             .arg("--log")
             .arg(self.root.join("handoff.log"))
             .env("MUSTER_HERDR", &self.herdr)
@@ -530,11 +525,17 @@ fn payload(tool: &str, field: &str, value: &str, cwd: &Path) -> String {
     .to_string()
 }
 
-fn denial(out: &str) -> String {
+/// The note the hook attached, which must never come with a decision.
+fn hint(out: &str) -> String {
     let body: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(body["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
-    body["hookSpecificOutput"]["permissionDecisionReason"]
+    assert!(
+        body["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "the hook decides nothing: {out}"
+    );
+    body["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap()
         .to_string()
@@ -611,8 +612,8 @@ fn drop_closes_the_pane() {
 }
 
 #[test]
-fn the_gate_denies_a_write_into_a_checkout_and_names_the_remedy() {
-    let sandbox = Sandbox::new("gate-deny");
+fn the_gate_notes_a_write_into_a_checkout_and_names_the_remedy() {
+    let sandbox = Sandbox::new("gate-note");
     let repo = sandbox.jj_repo("alpha");
     let target = repo.join("src/a.rs");
 
@@ -622,12 +623,40 @@ fn the_gate_denies_a_write_into_a_checkout_and_names_the_remedy() {
         &payload("Write", "file_path", &target.display().to_string(), &repo),
     );
 
-    let why = denial(&out);
-    assert!(why.contains("muster adopt <bookmark>"), "{why}");
-    assert!(why.contains(&repo.display().to_string()), "{why}");
+    let note = hint(&out);
+    assert!(note.contains("only one changing it"), "{note}");
+    assert!(note.contains("muster adopt <bookmark>"), "{note}");
+    assert!(note.contains(&repo.display().to_string()), "{note}");
     assert!(
-        why.contains("<bookmark>/alpha-<bookmark>/src/a.rs"),
-        "{why}"
+        note.contains("<bookmark>/alpha-<bookmark>/src/a.rs"),
+        "{note}"
+    );
+}
+
+#[test]
+fn the_gate_notes_a_conversation_once() {
+    let sandbox = Sandbox::new("gate-once");
+    let repo = sandbox.jj_repo("alpha");
+    let first = payload(
+        "Write",
+        "file_path",
+        &repo.join("src/a.rs").display().to_string(),
+        &repo,
+    );
+    let second = payload(
+        "Edit",
+        "file_path",
+        &repo.join("src/b.rs").display().to_string(),
+        &repo,
+    );
+
+    let out = sandbox.feed(&repo, &["hook", "pretooluse"], &first);
+    hint(&out);
+    let out = sandbox.feed(&repo, &["hook", "pretooluse"], &second);
+
+    assert_eq!(
+        out, "",
+        "the second write of a conversation passes in silence"
     );
 }
 
@@ -704,8 +733,8 @@ fn a_symlink_into_a_checkout_does_not_evade_the_gate() {
         ),
     );
 
-    assert!(!out.is_empty(), "a symlinked checkout write must be denied");
-    denial(&out);
+    assert!(!out.is_empty(), "a symlinked checkout write is seen");
+    hint(&out);
 }
 
 #[test]
@@ -721,8 +750,8 @@ fn a_relative_climb_back_into_a_checkout_does_not_evade_the_gate() {
         &payload("Write", "file_path", "../../../code/alpha/src/a.rs", &ws),
     );
 
-    assert!(!out.is_empty(), "a climb out of the session must be denied");
-    denial(&out);
+    assert!(!out.is_empty(), "a climb out of the session is seen");
+    hint(&out);
 }
 
 /// A real process to wait on, so the handoff is tested against the operating
@@ -764,8 +793,18 @@ fn the_handoff_closes_the_old_pane_waits_for_it_to_die_then_resumes() {
         "the old pane closes before the new one starts:\n{log}"
     );
     assert!(
-        log.contains("agent start feat-x --kind claude --pane w1:p1 -- --resume s-1"),
+        log.contains("agent start feat-x --kind claude --pane w1:p1 -- --resume s-1 "),
         "{log}"
+    );
+    let dir = sandbox.sessions().join("feat-x/alpha-feat-x");
+    assert!(
+        log.contains(&format!("now runs in {}", dir.display())),
+        "the conversation is told where it is and goes on by itself:\n{log}"
+    );
+    let focus = position(&log, "workspace focus w1").expect(&log);
+    assert!(
+        start < focus,
+        "the view follows the conversation once it has arrived:\n{log}"
     );
     assert!(
         elapsed >= std::time::Duration::from_secs(2),

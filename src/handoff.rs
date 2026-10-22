@@ -22,7 +22,7 @@
 //! `adopt` has ended and a turn end reports no background work left. The
 //! turn ends come from the ledger `muster hook stop` writes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,15 @@ impl Origin {
     }
 }
 
+/// Where a conversation arrives: the workspace herdr made for it, its pane,
+/// and the directory the conversation works in from then on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landing {
+    pub pane: String,
+    pub workspace: String,
+    pub dir: PathBuf,
+}
+
 /// Everything the detached half needs. Absent when the caller is not a Claude
 /// Code conversation in a herdr pane, which is the plain-shell case.
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +84,8 @@ pub struct Handoff {
     pub old_pane: String,
     pub old_pid: u32,
     pub new_pane: String,
+    pub new_workspace: String,
+    pub dir: PathBuf,
     pub session: String,
     pub name: String,
 }
@@ -88,16 +99,29 @@ pub struct Handoff {
 pub fn plan(
     origin: &Origin,
     claude_pid: Option<u32>,
-    new_pane: Option<&str>,
+    landing: Option<&Landing>,
     name: &str,
 ) -> Option<Handoff> {
+    let landing = landing?;
     Some(Handoff {
         old_pane: origin.pane.clone()?,
         old_pid: claude_pid?,
-        new_pane: new_pane?.to_string(),
+        new_pane: landing.pane.clone(),
+        new_workspace: landing.workspace.clone(),
+        dir: landing.dir.clone(),
         session: origin.session.clone()?,
         name: name.to_string(),
     })
+}
+
+/// The turn the resumed conversation starts on. Without it the conversation
+/// arrives waiting for input, and the human has to tell it to go on.
+pub fn continue_prompt(dir: &Path) -> String {
+    format!(
+        "This conversation now runs in {}, the workspace muster made for it. \
+         Continue the task you were on from here.",
+        dir.display()
+    )
 }
 
 /// Starts the detached half and returns at once. The caller is about to be
@@ -115,6 +139,10 @@ pub fn spawn(plan: &Handoff, after_ms: u64, log: &Path) -> Result<(), String> {
         .arg(plan.old_pid.to_string())
         .arg("--new-pane")
         .arg(&plan.new_pane)
+        .arg("--new-workspace")
+        .arg(&plan.new_workspace)
+        .arg("--dir")
+        .arg(&plan.dir)
         .arg("--session")
         .arg(&plan.session)
         .arg("--name")
@@ -306,7 +334,12 @@ pub fn run(plan: &Handoff, after_ms: u64, log: &Path) -> Result<(), String> {
     // work in it, so its state is read again rather than spending the only
     // attempt on a stale answer.
     let started = if await_prompt(&plan.new_pane, prompt_timeout()) {
-        herdr::agent_start(&plan.name, &plan.new_pane, &plan.session)
+        herdr::agent_start(
+            &plan.name,
+            &plan.new_pane,
+            &plan.session,
+            &continue_prompt(&plan.dir),
+        )
     } else {
         Err(format!("{} never came to a shell prompt", plan.new_pane))
     };
@@ -332,6 +365,9 @@ pub fn run(plan: &Handoff, after_ms: u64, log: &Path) -> Result<(), String> {
                 log,
                 &format!("resumed {} in {}", plan.session, plan.new_pane),
             );
+            // The human was looking at the pane that just closed, so the view
+            // follows the conversation to where it went on.
+            herdr::workspace_focus(&plan.new_workspace);
             Ok(())
         }
         Err(e) => {
@@ -357,14 +393,24 @@ mod tests {
         }
     }
 
+    fn landing() -> Landing {
+        Landing {
+            pane: "w2:p1".into(),
+            workspace: "w2".into(),
+            dir: PathBuf::from("/home/toph/sessions/feat-x/erker-feat-x"),
+        }
+    }
+
     #[test]
     fn a_claude_conversation_in_a_pane_moves() {
         assert_eq!(
-            plan(&origin(), Some(42), Some("w2:p1"), "feat-x"),
+            plan(&origin(), Some(42), Some(&landing()), "feat-x"),
             Some(Handoff {
                 old_pane: "w1:p1".into(),
                 old_pid: 42,
                 new_pane: "w2:p1".into(),
+                new_workspace: "w2".into(),
+                dir: PathBuf::from("/home/toph/sessions/feat-x/erker-feat-x"),
                 session: "abc-123".into(),
                 name: "feat-x".into(),
             })
@@ -377,12 +423,12 @@ mod tests {
             pane: Some("w1:p1".into()),
             session: None,
         };
-        assert_eq!(plan(&bare, Some(42), Some("w2:p1"), "feat-x"), None);
+        assert_eq!(plan(&bare, Some(42), Some(&landing()), "feat-x"), None);
     }
 
     #[test]
     fn an_agent_that_is_not_claude_stays_put() {
-        assert_eq!(plan(&origin(), None, Some("w2:p1"), "feat-x"), None);
+        assert_eq!(plan(&origin(), None, Some(&landing()), "feat-x"), None);
     }
 
     #[test]
@@ -391,7 +437,17 @@ mod tests {
             pane: None,
             session: Some("abc-123".into()),
         };
-        assert_eq!(plan(&outside, Some(42), Some("w2:p1"), "feat-x"), None);
+        assert_eq!(plan(&outside, Some(42), Some(&landing()), "feat-x"), None);
+    }
+
+    #[test]
+    fn the_resumed_conversation_is_told_where_it_is() {
+        let prompt = continue_prompt(Path::new("/home/toph/sessions/feat-x/erker-feat-x"));
+        assert!(
+            prompt.contains("/home/toph/sessions/feat-x/erker-feat-x"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Continue"), "{prompt}");
     }
 
     #[test]

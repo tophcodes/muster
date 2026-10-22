@@ -78,6 +78,10 @@ enum Command {
         #[arg(long)]
         new_pane: String,
         #[arg(long)]
+        new_workspace: String,
+        #[arg(long)]
+        dir: std::path::PathBuf,
+        #[arg(long)]
         session: String,
         #[arg(long)]
         name: String,
@@ -100,8 +104,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum HookEvent {
-    /// Read a PreToolUse payload on stdin and deny a write aimed at one of
-    /// the human's own checkouts. Every other call passes without a decision.
+    /// Read a PreToolUse payload on stdin and, once per conversation, note a
+    /// write aimed at one of the human's own checkouts. Nothing is ever
+    /// denied.
     #[command(name = "pretooluse")]
     PreToolUse,
     /// Read a Stop payload on stdin and record the background work still in
@@ -128,6 +133,8 @@ fn main() -> ExitCode {
             old_pane,
             old_pid,
             new_pane,
+            new_workspace,
+            dir,
             session,
             name,
             log,
@@ -136,6 +143,8 @@ fn main() -> ExitCode {
                 old_pane: old_pane.clone(),
                 old_pid: *old_pid,
                 new_pane: new_pane.clone(),
+                new_workspace: new_workspace.clone(),
+                dir: dir.clone(),
                 session: session.clone(),
                 name: name.clone(),
             },

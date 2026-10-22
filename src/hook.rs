@@ -1,15 +1,22 @@
-//! The PreToolUse gate that turns the first write into an isolated session.
+//! The PreToolUse hook that tells a conversation when it writes into one of
+//! the human's own checkouts.
 //!
-//! Claude Code hands a hook the tool call on stdin and reads a decision on
-//! stdout. A write aimed at one of the human's own checkouts is denied, and
-//! the denial carries the remedy, because the agent that reads it is the one
-//! that has to perform it. Anything else produces no decision at all, so the
-//! normal permission flow runs untouched.
+//! Claude Code hands a hook the tool call on stdin and reads what it says on
+//! stdout. A write aimed at a checkout the human works in directly gets a
+//! note next to the tool result: that this is fine for a conversation working
+//! there alone, and how to isolate when another one works in the same
+//! checkout. The note carries the whole remedy, because the agent that reads
+//! it is the one that has to perform it. The write itself goes ahead.
 //!
-//! `allow` is never emitted. It would override the user's own permission
-//! settings for that call, which is not this gate's business.
+//! One note per conversation. The first write records a marker under the
+//! state directory, and every later write in the same conversation passes in
+//! silence.
 //!
-//! The gate reads the file a tool names. A `Bash` command names none, so a
+//! No permission decision is ever emitted. `allow` would override the user's
+//! own permission settings for that call, and `deny` turns a tool the human
+//! wants used into one the agent routes around.
+//!
+//! The hook reads the file a tool names. A `Bash` command names none, so a
 //! write performed through the shell passes; see the README on why the shell
 //! is not parsed here.
 
@@ -19,10 +26,12 @@ use std::path::{Path, PathBuf};
 use crate::backend;
 use crate::paths;
 
-/// The part of a tool call the gate reads.
+/// The part of a tool call the hook reads.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     pub tool_name: String,
+    /// The conversation, which is what the note is counted per.
+    pub session: Option<String>,
     /// Where the session runs, which a relative target is resolved against.
     pub cwd: Option<PathBuf>,
     /// The file the tool is about to write. Absent for every tool that names
@@ -32,13 +41,14 @@ pub struct Call {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// No decision is reported, and the tool call continues through the
-    /// normal permission flow.
+    /// Nothing is said, and the tool call continues through the normal
+    /// permission flow.
     Silent,
-    Deny(String),
+    /// The call continues, and the agent reads this next to the tool result.
+    Hint(String),
 }
 
-/// Reads the fields the gate needs out of a hook payload.
+/// Reads the fields the hook needs out of a hook payload.
 ///
 /// Write and Edit carry `file_path`, NotebookEdit carries `notebook_path`.
 /// A payload that names no file leaves `target` empty.
@@ -52,6 +62,7 @@ pub fn parse(raw: &str) -> Call {
     };
     Call {
         tool_name: text("/tool_name").unwrap_or_default(),
+        session: text("/session_id"),
         cwd: text("/cwd").map(PathBuf::from),
         target: text("/tool_input/file_path")
             .or_else(|| text("/tool_input/notebook_path"))
@@ -60,7 +71,7 @@ pub fn parse(raw: &str) -> Call {
     }
 }
 
-/// The checkouts the gate reserves for the human, and the directories sessions
+/// The checkouts the human works in directly, and the directories sessions
 /// are allowed to write in: the default sessions root and the one of every
 /// place, as `(repositories, sessions)` pairs.
 pub struct Gate {
@@ -110,17 +121,19 @@ impl Gate {
         let repo = paths::enclosing_repo(&target, &|p: &Path| backend::detect(p).is_some());
         let sessions = paths::place_for(repo.as_deref().unwrap_or(&target), &self.places)
             .unwrap_or_else(|| self.sessions.clone());
-        Decision::Deny(reason(&target, root, &sessions, repo.as_deref()))
+        Decision::Hint(reason(&target, root, &sessions, repo.as_deref()))
     }
 }
 
-/// The denial text, which is the only thing the blocked agent sees. It has to
-/// carry the whole remedy: the command, who chooses the bookmark, and where
-/// the write goes once the session exists.
+/// The note, which is the only thing the agent reads. It has to carry the
+/// whole remedy: when it applies, the command, who chooses the bookmark, and
+/// where the work goes once the session exists.
 fn reason(target: &Path, root: &Path, sessions: &Path, repo: Option<&Path>) -> String {
     let head = format!(
-        "Writes under {} belong to the checkout the human is working in. \
-         Isolate this session first; no human needs to answer.\n\n",
+        "This write lands in {}, a checkout the human works in directly. That is \
+         fine while this conversation is the only one changing it. If another \
+         conversation works in the same checkout at the same time, isolate \
+         first:\n\n",
         root.display()
     );
     let pick = "Pick <bookmark> yourself from the task you are working on: short, \
@@ -137,14 +150,13 @@ fn reason(target: &Path, root: &Path, sessions: &Path, repo: Option<&Path>) -> S
             format!(
                 "{head}  cd {} && muster adopt <bookmark>\n\n\
                  {pick} That creates {workspace}/ on that bookmark and prints the path. \
-                 Retry this write at {workspace}/{rest} and keep working there.",
+                 This file is then {workspace}/{rest}; keep working there.",
                 repo.display()
             )
         }
         None => format!(
             "{head}  muster adopt <bookmark> <repository>\n\n\
-             {pick} It prints the workspace path it created under {}. \
-             Retry this write there and keep working there.",
+             {pick} It prints the workspace path it created under {}; keep working there.",
             sessions.display()
         ),
     }
@@ -154,17 +166,40 @@ fn reason(target: &Path, root: &Path, sessions: &Path, repo: Option<&Path>) -> S
 pub fn render(decision: &Decision) -> Option<String> {
     match decision {
         Decision::Silent => None,
-        Decision::Deny(why) => Some(
+        Decision::Hint(note) => Some(
             serde_json::json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": why,
+                    "additionalContext": note,
                 }
             })
             .to_string(),
         ),
     }
+}
+
+/// Where the hook remembers that a conversation has had its note.
+fn marker(session: &str) -> PathBuf {
+    paths::state_dir().join("hinted").join(session)
+}
+
+/// Whether the conversation has had its note, recording that it now has.
+///
+/// A call without a conversation id is noted every time, since nothing could
+/// remember it.
+fn already_hinted(session: Option<&str>) -> bool {
+    let Some(session) = session else {
+        return false;
+    };
+    let path = marker(session);
+    if path.exists() {
+        return true;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, b"");
+    false
 }
 
 /// `muster hook pretooluse`
@@ -173,7 +208,12 @@ pub fn pretooluse() -> Result<(), String> {
     std::io::stdin()
         .read_to_string(&mut raw)
         .map_err(|e| format!("cannot read the hook payload: {e}"))?;
-    if let Some(out) = render(&Gate::from_env().decide(&parse(&raw))) {
+    let call = parse(&raw);
+    let decision = Gate::from_env().decide(&call);
+    if matches!(decision, Decision::Hint(_)) && already_hinted(call.session.as_deref()) {
+        return Ok(());
+    }
+    if let Some(out) = render(&decision) {
         println!("{out}");
     }
     Ok(())
@@ -197,19 +237,21 @@ mod tests {
     fn write_to(target: &str, cwd: Option<&str>) -> Call {
         Call {
             tool_name: "Write".into(),
+            session: None,
             cwd: cwd.map(PathBuf::from),
             target: Some(PathBuf::from(target)),
         }
     }
 
     #[test]
-    fn a_write_payload_yields_its_file() {
+    fn a_write_payload_yields_its_file_and_conversation() {
         let call = parse(
             r#"{"session_id":"s","cwd":"/home/toph/code/erker","hook_event_name":"PreToolUse",
                 "tool_name":"Write","tool_input":{"file_path":"/home/toph/code/erker/src/a.rs",
                 "content":"x"}}"#,
         );
         assert_eq!(call.tool_name, "Write");
+        assert_eq!(call.session, Some("s".into()));
         assert_eq!(call.cwd, Some(PathBuf::from("/home/toph/code/erker")));
         assert_eq!(
             call.target,
@@ -249,18 +291,18 @@ mod tests {
     }
 
     #[test]
-    fn a_denial_in_a_place_points_at_that_place_s_sessions() {
+    fn a_note_in_a_place_points_at_that_place_s_sessions() {
         let call = write_to("/home/toph/code/hausgold/workspaces/main/a.rb", None);
-        let Decision::Deny(why) = gate().decide(&call) else {
-            panic!("a write into the checkout is denied");
+        let Decision::Hint(note) = gate().decide(&call) else {
+            panic!("a write into the checkout gets a note");
         };
-        assert!(why.contains("/home/toph/code/hausgold/sessions"), "{why}");
+        assert!(note.contains("/home/toph/code/hausgold/sessions"), "{note}");
     }
 
     #[test]
-    fn a_write_into_a_checkout_is_denied() {
+    fn a_write_into_a_checkout_gets_a_note() {
         let call = write_to("/home/toph/code/erker/src/a.rs", None);
-        assert!(matches!(gate().decide(&call), Decision::Deny(_)));
+        assert!(matches!(gate().decide(&call), Decision::Hint(_)));
     }
 
     #[test]
@@ -285,6 +327,7 @@ mod tests {
     fn a_tool_that_names_no_file_is_left_alone() {
         let call = Call {
             tool_name: "Bash".into(),
+            session: None,
             cwd: Some(PathBuf::from("/home/toph/code/erker")),
             target: None,
         };
@@ -294,7 +337,7 @@ mod tests {
     #[test]
     fn a_relative_target_is_resolved_against_the_working_directory() {
         let call = write_to("src/a.rs", Some("/home/toph/code/erker"));
-        assert!(matches!(gate().decide(&call), Decision::Deny(_)));
+        assert!(matches!(gate().decide(&call), Decision::Hint(_)));
     }
 
     #[test]
@@ -303,53 +346,55 @@ mod tests {
             "../../../code/erker/src/a.rs",
             Some("/home/toph/sessions/feat/erker-feat"),
         );
-        assert!(matches!(gate().decide(&call), Decision::Deny(_)));
+        assert!(matches!(gate().decide(&call), Decision::Hint(_)));
     }
 
     #[test]
-    fn the_denial_names_the_command_the_bookmark_and_the_retry_path() {
-        let why = reason(
+    fn the_note_names_when_it_applies_the_command_the_bookmark_and_the_path() {
+        let note = reason(
             Path::new("/home/toph/code/erker/src/a.rs"),
             Path::new("/home/toph/code"),
             Path::new("/home/toph/sessions"),
             Some(Path::new("/home/toph/code/erker")),
         );
+        assert!(note.contains("only one changing it"), "{note}");
         assert!(
-            why.contains("cd /home/toph/code/erker && muster adopt <bookmark>"),
-            "{why}"
+            note.contains("cd /home/toph/code/erker && muster adopt <bookmark>"),
+            "{note}"
         );
-        assert!(why.contains("Pick <bookmark> yourself"), "{why}");
+        assert!(note.contains("Pick <bookmark> yourself"), "{note}");
         assert!(
-            why.contains("/home/toph/sessions/<bookmark>/erker-<bookmark>/src/a.rs"),
-            "{why}"
+            note.contains("/home/toph/sessions/<bookmark>/erker-<bookmark>/src/a.rs"),
+            "{note}"
         );
     }
 
     #[test]
-    fn a_denial_outside_any_repository_still_names_the_command() {
-        let why = reason(
+    fn a_note_outside_any_repository_still_names_the_command() {
+        let note = reason(
             Path::new("/home/toph/code/notes.txt"),
             Path::new("/home/toph/code"),
             Path::new("/home/toph/sessions"),
             None,
         );
         assert!(
-            why.contains("muster adopt <bookmark> <repository>"),
-            "{why}"
+            note.contains("muster adopt <bookmark> <repository>"),
+            "{note}"
         );
-        assert!(why.contains("/home/toph/sessions"), "{why}");
+        assert!(note.contains("/home/toph/sessions"), "{note}");
     }
 
     #[test]
-    fn only_a_denial_produces_output() {
+    fn only_a_note_produces_output_and_it_decides_nothing() {
         assert_eq!(render(&Decision::Silent), None);
-        let out = render(&Decision::Deny("because".into())).unwrap();
+        let out = render(&Decision::Hint("because".into())).unwrap();
         let body: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(body["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-        assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert_eq!(
-            body["hookSpecificOutput"]["permissionDecisionReason"],
-            "because"
+        assert_eq!(body["hookSpecificOutput"]["additionalContext"], "because");
+        assert!(
+            body["hookSpecificOutput"]
+                .get("permissionDecision")
+                .is_none()
         );
     }
 }

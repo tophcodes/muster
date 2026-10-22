@@ -135,6 +135,12 @@ command that finishes the move by hand. The conversation keeps its pane in
 every one of these cases. Without the Stop hook installed, no move ever
 happens.
 
+The resume carries a prompt naming the new working directory and telling the
+conversation to continue its task, so it goes back to work on arrival instead
+of waiting for the human to say so. Once it has arrived, the handoff focuses
+the new workspace: the human was looking at the pane that just closed, and the
+view follows the conversation.
+
 herdr reports a started agent only once it waits for input. A resumed
 conversation that goes straight to work times that wait out while it runs, so
 after a failed start the handoff asks herdr what runs in the new pane, and a
@@ -148,7 +154,8 @@ conversation started in. Only the working directory changes.
 ## The write gate
 
 `muster hook pretooluse` is a Claude Code PreToolUse hook. It reads the tool
-call on stdin and denies a write aimed at one of the human's own checkouts:
+call on stdin and, when the write aims at one of the human's own checkouts,
+attaches a note the agent reads next to the tool result. The write goes ahead:
 
 ```json
 {
@@ -163,31 +170,35 @@ call on stdin and denies a write aimed at one of the human's own checkouts:
 }
 ```
 
-A path under `MUSTER_REPO_ROOTS` and outside the sessions root is denied.
+A path under `MUSTER_REPO_ROOTS` and outside the sessions root gets the note.
 Everything else produces no output, so the user's own permission settings
-decide as they normally would. `allow` is never emitted, because it would
-override those settings for that call.
+decide as they normally would. No permission decision is ever emitted: `allow`
+would override those settings for that call, and `deny` turns a tool the human
+wants used into one the agent routes around.
+
+The note says that writing there is fine for a conversation working in the
+checkout alone, and carries the whole remedy for the case where another one
+works there too: the `muster adopt` command to run, that the agent picks the
+bookmark from its own task, and the path the file has once the session exists.
+An agent acts on it without a human answering anything.
+
+One note per conversation. The first write records the conversation id under
+`$XDG_STATE_HOME/muster/hinted/`, and every later write of that conversation
+passes in silence.
 
 Symlinks and `..` are resolved against the filesystem before the comparison,
-so neither a shortcut into a checkout nor a climb out of a session evades the
-gate.
-
-The denial carries the whole remedy: the `muster adopt` command to run, that
-the agent picks the bookmark from its own task, and the exact path to retry the
-write at. An agent acts on it without a human answering anything.
+so neither a shortcut into a checkout nor a climb out of a session goes
+unnoticed.
 
 ### Bash
 
-A shell command names no file, so `sed -i` and `> file` pass the gate. Reading
-shell to find writes means deciding what `make`, `cargo build` or a script
-touches, which no regular expression settles; a false deny on `rg` or `cargo
-test` costs more than the writes it would catch, because a gate that blocks
-ordinary work is a gate an agent learns to route around.
+A shell command names no file, so `sed -i` and `> file` pass the gate without
+a note. Reading shell to find writes means deciding what `make`, `cargo build`
+or a script touches, which no regular expression settles.
 
 The gate therefore reads only the file a tool names. Coverage comes from the
-denial text instead: it says the whole checkout root is off limits, and an
-agent that has read it once works in the session directory from then on,
-whichever tool it reaches for.
+note instead: it names the whole checkout root, and an agent that has read it
+once knows where it works, whichever tool it reaches for.
 
 ## Environment
 

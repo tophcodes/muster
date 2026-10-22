@@ -64,7 +64,11 @@ fn same_place(dir: &Path, repos: &[PathBuf]) -> Result<(), String> {
 
 /// Adopts one repository and reports the herdr pane its workspace got, which
 /// is where a conversation would be resumed.
-fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<Option<String>, String> {
+fn adopt_one(
+    session: &mut Session,
+    repo: &Path,
+    colocate: bool,
+) -> Result<Option<handoff::Landing>, String> {
     let repo_name = names::repo_name(repo).ok_or("a repository needs a directory name")?;
     let name = names::workspace_dir_name(&repo_name, &session.bookmark);
     let path = session.dir.join(&name);
@@ -83,7 +87,11 @@ fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<Optio
     if registered.is_none() {
         eprintln!("muster: herdr did not register {name}; the workspace works without it");
     }
-    let pane = registered.as_ref().map(|r| r.pane_id.clone());
+    let landing = registered.as_ref().map(|r| handoff::Landing {
+        pane: r.pane_id.clone(),
+        workspace: r.workspace_id.clone(),
+        dir: path.clone(),
+    });
 
     session.workspaces.push(Workspace {
         repo: repo.to_path_buf(),
@@ -92,7 +100,7 @@ fn adopt_one(session: &mut Session, repo: &Path, colocate: bool) -> Result<Optio
         backend,
         herdr_id: registered.map(|r| r.workspace_id),
     });
-    Ok(pane)
+    Ok(landing)
 }
 
 /// `muster adopt <bookmark> [<repo>...]`
@@ -133,14 +141,14 @@ pub fn adopt(
             println!("{} is already in {bookmark}", repo.display());
             continue;
         }
-        let pane = adopt_one(&mut session, repo, colocate)?;
-        landing = landing.or(pane);
+        let made = adopt_one(&mut session, repo, colocate)?;
+        landing = landing.or(made);
     }
     session.save()?;
     report(&session);
 
     if handoff {
-        hand_over(&session, landing.as_deref());
+        hand_over(&session, landing.as_ref());
     }
     Ok(())
 }
@@ -151,7 +159,7 @@ pub fn adopt(
 /// detached half and returns. The move waits for the turn that runs this to
 /// end, and everything reported afterwards goes to the log in the session
 /// directory, because the pane it would print to is gone by then.
-fn hand_over(session: &Session, landing: Option<&str>) {
+fn hand_over(session: &Session, landing: Option<&handoff::Landing>) {
     let after_ms = ledger::now_ms();
     let origin = handoff::Origin::from_env();
     let claude = origin.pane.as_deref().and_then(herdr::claude_pid);

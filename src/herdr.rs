@@ -127,11 +127,13 @@ pub fn pane_close(pane: &str) {
         .output();
 }
 
-/// Resumes a Claude Code conversation in a pane sitting at a shell prompt.
-pub fn agent_start(name: &str, pane: &str, session: &str) -> Result<(), String> {
+/// Resumes a Claude Code conversation in a pane sitting at a shell prompt,
+/// with `prompt` as its next turn, so it goes back to work on arrival instead
+/// of waiting for the human to tell it to.
+pub fn agent_start(name: &str, pane: &str, session: &str, prompt: &str) -> Result<(), String> {
     let out = Command::new(binary())
         .args(["agent", "start", name, "--kind", "claude", "--pane", pane])
-        .args(["--", "--resume", session])
+        .args(["--", "--resume", session, prompt])
         .output()
         .map_err(|e| format!("herdr could not be run: {e}"))?;
     if out.status.success() {
@@ -142,6 +144,14 @@ pub fn agent_start(name: &str, pane: &str, session: &str) -> Result<(), String> 
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+/// Brings a workspace to the front. The conversation the human was looking at
+/// has just moved there, so the view follows it.
+pub fn workspace_focus(id: &str) {
+    let _ = Command::new(binary())
+        .args(["workspace", "focus", id])
+        .output();
 }
 
 /// Closes a registered workspace, so a discarded session leaves no pane
