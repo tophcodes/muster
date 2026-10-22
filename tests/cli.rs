@@ -803,8 +803,8 @@ fn the_handoff_closes_the_old_pane_waits_for_it_to_die_then_resumes() {
     );
     let focus = position(&log, "workspace focus w1").expect(&log);
     assert!(
-        start < focus,
-        "the view follows the conversation once it has arrived:\n{log}"
+        close < focus && focus < start,
+        "the view follows the conversation before the resume holds the call:\n{log}"
     );
     assert!(
         elapsed >= std::time::Duration::from_secs(2),

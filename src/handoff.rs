@@ -330,6 +330,13 @@ pub fn run(plan: &Handoff, after_ms: u64, log: &Path) -> Result<(), String> {
     }
     note(log, &format!("pid {} is gone", plan.old_pid));
 
+    // The human was looking at the pane that just closed, so the view follows
+    // the conversation before anything happens in the new pane. herdr reports
+    // a started agent only once it waits for input, and a conversation that
+    // goes straight to work holds that call for its whole timeout; a focus
+    // after it would arrive half a minute late.
+    herdr::workspace_focus(&plan.new_workspace);
+
     // Closing the old pane took a moment, and the new one may have picked up
     // work in it, so its state is read again rather than spending the only
     // attempt on a stale answer.
@@ -365,9 +372,6 @@ pub fn run(plan: &Handoff, after_ms: u64, log: &Path) -> Result<(), String> {
                 log,
                 &format!("resumed {} in {}", plan.session, plan.new_pane),
             );
-            // The human was looking at the pane that just closed, so the view
-            // follows the conversation to where it went on.
-            herdr::workspace_focus(&plan.new_workspace);
             Ok(())
         }
         Err(e) => {
