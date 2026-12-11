@@ -72,10 +72,14 @@ colocated with `jj git init --colocate` on first adoption and follows the
 Jujutsu path from then on; `--no-colocate` keeps it on `git worktree add` with
 a branch of the same name.
 
-A Jujutsu workspace cut from a colocated repository carries no `.git`, so every
-git command inside it fails. Each workspace therefore holds
-`.muster/WORKSPACE.md` naming the Jujutsu equivalents. That directory ignores
-itself, so it never shows up as uncommitted work.
+A Jujutsu workspace cut from a colocated repository is a git worktree as well
+when jj is 0.46 or later, so git and the tools that need it run inside it.
+muster asks for that with `git.colocate=true`, whatever the user's own
+setting. Older jj cannot colocate a workspace, and every git command inside one
+fails. Each workspace holds `.muster/WORKSPACE.md`, which says which of the two
+applies and names the Jujutsu equivalents, because a `git commit` does not
+move the session's bookmark. That directory ignores itself, so it never shows
+up as uncommitted work.
 
 ## Moving the conversation
 
@@ -221,4 +225,4 @@ without `--purge` leaves it open: the transcript in that pane is often the
 reason to come back to a landed session.
 
 `herdr worktree` is never used. It is git specific and fails against a Jujutsu
-workspace.
+workspace that is not a git worktree as well.

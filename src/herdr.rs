@@ -7,7 +7,7 @@
 //! Every call here is best effort. muster runs without herdr.
 //!
 //! `herdr worktree` is never used: it is git specific and fails against a jj
-//! workspace, which has no `.git`.
+//! workspace that is not a git worktree as well.
 
 use std::path::Path;
 use std::process::Command;

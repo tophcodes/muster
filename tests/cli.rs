@@ -309,9 +309,28 @@ fn a_repository_argument_is_optional_and_defaults_to_the_one_below_the_caller() 
     assert!(sandbox.sessions().join("feat-x/alpha-feat-x").is_dir());
 }
 
+/// The jj on PATH as `(major, minor)`.
+fn jj_version(sandbox: &Sandbox) -> (u32, u32) {
+    let out = sandbox.vcs(&sandbox.code(), "jj", &["--version"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut parts = text
+        .split_whitespace()
+        .nth(1)
+        .expect("jj --version names a version")
+        .split('.')
+        .map(|n| n.parse::<u32>().expect("a numeric version"));
+    (parts.next().unwrap(), parts.next().unwrap())
+}
+
 #[test]
-fn a_plain_git_repository_is_colocated_and_its_workspace_has_no_git() {
+fn a_plain_git_repository_is_colocated_and_its_workspace_gets_a_git_worktree() {
     let sandbox = Sandbox::new("colocate");
+    // The workspace follows muster, not the user's default for colocation.
+    fs::write(
+        sandbox.home().join(".config/jj/config.toml"),
+        "[user]\nname = \"muster test\"\nemail = \"muster@localhost\"\n[git]\ncolocate = false\n",
+    )
+    .unwrap();
     let repo = sandbox.git_repo("beta");
     assert!(!repo.join(".jj").exists());
 
@@ -320,12 +339,33 @@ fn a_plain_git_repository_is_colocated_and_its_workspace_has_no_git() {
     assert!(repo.join(".jj").is_dir(), "the repository speaks jj now");
     let ws = sandbox.sessions().join("feat-x/beta-feat-x");
     assert!(ws.join(".jj").exists());
-    assert!(
-        !ws.join(".git").exists(),
-        "a jj workspace carries no git directory"
-    );
     let note = fs::read_to_string(ws.join(".muster/WORKSPACE.md")).unwrap();
-    assert!(note.contains("no `.git`"));
+
+    // jj colocates a workspace besides the default one from 0.46 on.
+    if jj_version(&sandbox) < (0, 46) {
+        assert!(
+            !ws.join(".git").exists(),
+            "this jj cannot colocate a workspace"
+        );
+        assert!(note.contains("no `.git`"));
+        return;
+    }
+
+    assert!(ws.join(".git").exists(), "the workspace is a git worktree");
+    sandbox.vcs(&ws, "git", &["status"]);
+    let head = sandbox.vcs(&ws, "git", &["rev-parse", "HEAD"]);
+    let parent = sandbox.vcs(
+        &ws,
+        "jj",
+        &["log", "--no-graph", "-r", "@-", "-T", "commit_id"],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        String::from_utf8_lossy(&parent.stdout).trim(),
+        "git sees the commit the workspace stands on"
+    );
+    assert!(note.contains("git worktree"));
+    assert!(!note.contains("no `.git`"));
 }
 
 #[test]

@@ -1,9 +1,10 @@
 //! The instruction file a workspace carries.
 //!
-//! An agent's reflex in a checkout is to reach for git. In a jj workspace cut
-//! from a colocated repository there is no `.git` at all, so every git command
-//! fails and the agent reports that the workspace is broken. The file states
-//! the jj equivalents at the place where the agent stands.
+//! An agent's reflex in a checkout is to reach for git. A jj workspace is a
+//! git worktree as well only when jj colocates it; without one every git
+//! command fails and the agent reports that the workspace is broken, and with
+//! one a git commit bypasses the session's bookmark. The file states which of
+//! the two holds and the jj equivalents, at the place where the agent stands.
 
 use std::fs;
 use std::path::Path;
@@ -15,7 +16,9 @@ pub const FILE: &str = "WORKSPACE.md";
 
 use crate::backend::Backend;
 
-pub fn text(backend: Backend, name: &str, repo: &Path, bookmark: &str) -> String {
+/// The note for a workspace. `colocated` says whether a jj workspace is a git
+/// worktree as well; a git workspace always is one.
+pub fn text(backend: Backend, colocated: bool, name: &str, repo: &Path, bookmark: &str) -> String {
     let head = format!(
         "# Workspace `{name}`\n\n\
          A workspace of `{}` for the muster session `{bookmark}`.\n\
@@ -23,11 +26,22 @@ pub fn text(backend: Backend, name: &str, repo: &Path, bookmark: &str) -> String
         repo.display()
     );
 
+    let git = if colocated {
+        "## Commit with jj, read with git as you like\n\n\
+         This Jujutsu workspace is a git worktree as well, so git and the tools\n\
+         that need it work here. git sees a detached `HEAD` on the commit below\n\
+         the working copy, and every jj command moves it. A `git commit` or\n\
+         `git checkout` does not move the session's bookmark, so record work\n\
+         through jj. The Jujutsu equivalents:\n\n"
+    } else {
+        "## git does not work in this directory\n\n\
+         This Jujutsu workspace carries no `.git`, so every git command here fails\n\
+         with \"not a git repository\". The Jujutsu equivalents:\n\n"
+    };
+
     let body = match backend {
         Backend::Jj => format!(
-            "## git does not work in this directory\n\n\
-             A Jujutsu workspace carries no `.git`, so every git command here fails with\n\
-             \"not a git repository\". The Jujutsu equivalents:\n\n\
+            "{git}\
              | instead of | run |\n\
              | --- | --- |\n\
              | `git status` | `jj status` |\n\
@@ -66,14 +80,18 @@ pub fn write(
     repo: &Path,
     bookmark: &str,
 ) -> Result<(), String> {
+    let colocated = path.join(".git").exists();
     let dir = path.join(DIR);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     // The pattern covers this file too, so the whole directory is invisible to
     // jj's snapshot and to git status.
     fs::write(dir.join(".gitignore"), "*\n")
         .map_err(|e| format!("cannot write the workspace ignore file: {e}"))?;
-    fs::write(dir.join(FILE), text(backend, name, repo, bookmark))
-        .map_err(|e| format!("cannot write the workspace instructions: {e}"))
+    fs::write(
+        dir.join(FILE),
+        text(backend, colocated, name, repo, bookmark),
+    )
+    .map_err(|e| format!("cannot write the workspace instructions: {e}"))
 }
 
 #[cfg(test)]
@@ -85,6 +103,7 @@ mod tests {
     fn the_jj_note_names_the_missing_git_and_the_bookmark() {
         let note = text(
             Backend::Jj,
+            false,
             "erker-feat",
             &PathBuf::from("/code/erker"),
             "feat",
@@ -95,9 +114,25 @@ mod tests {
     }
 
     #[test]
+    fn the_note_of_a_colocated_jj_workspace_says_git_works_and_jj_commits() {
+        let note = text(
+            Backend::Jj,
+            true,
+            "erker-feat",
+            &PathBuf::from("/code/erker"),
+            "feat",
+        );
+        assert!(!note.contains("no `.git`"));
+        assert!(note.contains("git worktree"));
+        assert!(note.contains("record work\nthrough jj"));
+        assert!(note.contains("jj commit -m M"));
+    }
+
+    #[test]
     fn the_git_note_does_not_claim_git_is_missing() {
         let note = text(
             Backend::Git,
+            true,
             "erker-feat",
             &PathBuf::from("/code/erker"),
             "feat",

@@ -130,10 +130,25 @@ pub fn add_workspace(
             // last committed state of the repository rather than from `@`,
             // which would drag the human's uncommitted work into it.
             let base = if exists { bookmark } else { "@-" };
+            // From jj 0.46 on, a workspace of a colocated repository is a git
+            // worktree as well when `git.colocate` is on, so tools that need
+            // git run in it. The setting overrides the user's default; jj
+            // before 0.46 ignores it here and the workspace has no `.git`,
+            // where `--colocate` would fail outright.
             run(
                 repo,
                 "jj",
-                &["workspace", "add", "--name", name, "-r", base, &target],
+                &[
+                    "--config",
+                    "git.colocate=true",
+                    "workspace",
+                    "add",
+                    "--name",
+                    name,
+                    "-r",
+                    base,
+                    &target,
+                ],
             )?;
             if !exists {
                 run(path, "jj", &["bookmark", "set", bookmark, "-r", "@"])?;
