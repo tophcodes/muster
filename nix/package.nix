@@ -15,14 +15,15 @@
 
       cargoLock.lockFile = ../Cargo.lock;
 
-      # muster drives repositories by running git and jj, so both belong to the
-      # closure rather than to whatever the caller happens to have on PATH.
+      # muster runs the git and jj the caller has on PATH, so a repository is
+      # never touched by two jj versions with different defaults. The bundled
+      # git and jj are a fallback for a PATH that lacks them.
       nativeBuildInputs = [pkgs.makeBinaryWrapper];
       nativeCheckInputs = [pkgs.git pkgs.jujutsu];
 
       postInstall = ''
         wrapProgram $out/bin/muster \
-          --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.git pkgs.jujutsu]}
+          --suffix PATH : ${pkgs.lib.makeBinPath [pkgs.git pkgs.jujutsu]}
       '';
 
       meta = {
